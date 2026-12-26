@@ -50,13 +50,21 @@ class RButtonStateMachine {
         this.eligibleSources := Map()
         this.swallowedOtherButtons := Map()
         this.pendingActions := []
+        this.pressId := 0
+        this.epoch := 0
+        this.pendingDrag := ""
     }
 
     ; Reset all per-press state on focus change, reload, or deactivation.
     ; If a physical RButtonDown was already consumed and not yet replayed,
     ; transition to Canceled so its matching RButtonUp is still suppressed.
     Reset() {
+        this.epoch++
         this.pendingActions.Length := 0
+        this.pendingDrag := ""
+        ; Discard canceled drag batches but still consume any paired physical ups.
+        for button in this.swallowedOtherButtons
+            this.swallowedOtherButtons[button] := true
         this.wheelRemainder := 0
         this.wheelAxis := ""
         if (this.state != RButtonStateMachine.STATE_IDLE)
@@ -65,13 +73,11 @@ class RButtonStateMachine {
 
     ; Full hard reset (used only when tearing down the engine completely)
     HardReset() {
-        this.pendingActions.Length := 0
-        this.wheelRemainder := 0
-        this.wheelAxis := ""
+        this.Reset()
         this.state := RButtonStateMachine.STATE_IDLE
         this.hasAnyBinding := false
-        ClearRButtonMap(this.eligibleSources)
-        ClearRButtonMap(this.swallowedOtherButtons)
+        this.eligibleSources.Clear()
+        this.swallowedOtherButtons.Clear()
     }
 
     ; Apply foreground-app scope and DPI-scaled drag threshold
@@ -80,11 +86,11 @@ class RButtonStateMachine {
         this.hasAnyBinding := hasAnyBinding ? true : false
         this.thresholdX := thresholdX > 0 ? Integer(thresholdX) : 4
         this.thresholdY := thresholdY > 0 ? Integer(thresholdY) : 4
-        ClearRButtonMap(this.eligibleSources)
+        this.eligibleSources.Clear()
         if (IsObject(eligibleSources)) {
             for srcKey, enabled in eligibleSources {
                 if (enabled)
-                    this.eligibleSources[srcKey] := true
+                    this.eligibleSources[srcKey] := enabled
             }
         }
     }
@@ -129,9 +135,17 @@ class RButtonStateMachine {
     ; Called after SendInput has delivered the deferred RIGHTDOWN for a drag.
     ; From this point on, the target app owns RButton natively and physical Up
     ; must pass through even if focus later changes.
-    MarkDragSent() {
-        if (this.state = RButtonStateMachine.STATE_RESTORING)
+    MarkDragSent(action := "") {
+        if (action = "")
+            action := this.pendingDrag
+        for button, drag in this.swallowedOtherButtons.Clone() {
+            if (drag = action)
+                this.swallowedOtherButtons.Delete(button)
+        }
+        if (this.pendingDrag = action) {
+            this.pendingDrag := ""
             this.state := RButtonStateMachine.STATE_IDLE
+        }
     }
 
     ; Process one raw mouse event.
@@ -140,7 +154,7 @@ class RButtonStateMachine {
     OnMouseEvent(eventType, x := 0, y := 0, delta := 0, buttonName := "", sameTarget := true, plain := true) {
         ; While waiting for the user's intent, exceeding the system drag
         ; threshold immediately transitions to native right-drag / mouse gesture.
-        if (this.state = RButtonStateMachine.STATE_WAITING) {
+        if (this.state = RButtonStateMachine.STATE_WAITING && eventType != "RightDown") {
             moved := (Abs(x - this.startX) >= this.thresholdX) || (Abs(y - this.startY) >= this.thresholdY)
             if (moved) {
                 if (sameTarget)
@@ -153,9 +167,7 @@ class RButtonStateMachine {
         if (eventType = "RightDown") {
             ; Self-heal if a prior RightUp was lost (e.g. UAC / Secure Desktop)
             if (this.state != RButtonStateMachine.STATE_IDLE) {
-                this.pendingActions.Length := 0
-                this.wheelRemainder := 0
-                this.wheelAxis := ""
+                this.Reset()
                 this.state := RButtonStateMachine.STATE_IDLE
             }
 
@@ -166,6 +178,7 @@ class RButtonStateMachine {
             this.wheelAxis := ""
             this.startX := x
             this.startY := y
+            this.pressId++
             this.state := RButtonStateMachine.STATE_WAITING
             return true
         }
@@ -186,9 +199,8 @@ class RButtonStateMachine {
             }
 
             if (prevState = RButtonStateMachine.STATE_RESTORING) {
-                dragAction := this.FindPendingDrag()
-                if (dragAction != "")
-                    dragAction.released := true
+                this.pendingDrag.events.Push({ button: "RButton", down: false })
+                this.pendingDrag := ""
                 return true
             }
 
@@ -238,9 +250,7 @@ class RButtonStateMachine {
         }
 
         if (this.state = RButtonStateMachine.STATE_RESTORING) {
-            dragAction := this.FindPendingDrag()
-            if (dragAction != "")
-                dragAction.wheels.Push({ axis: axis, delta: delta })
+            this.pendingDrag.events.Push({ axis: axis, delta: delta })
             return true
         }
 
@@ -265,6 +275,8 @@ class RButtonStateMachine {
         if (count > 0) {
             this.pendingActions.Push({
                 type: "WheelTrigger",
+                pressId: this.pressId,
+                epoch: this.epoch,
                 sourceKey: sourceKey,
                 count: count
             })
@@ -278,103 +290,48 @@ class RButtonStateMachine {
         if (this.swallowedOtherButtons.Has(buttonName))
             return true
 
-        if (this.state = RButtonStateMachine.STATE_WAITING) {
-            if (plain && sameTarget && this.IsSourceEligible(buttonName)) {
-                this.state := RButtonStateMachine.STATE_SWITCHING
-                this.swallowedOtherButtons[buttonName] := true
-                this.pendingActions.Push({ type: "OtherTriggerDown", sourceKey: buttonName })
-                return true
-            }
-            ; Unmapped mouse button while Waiting (e.g. browser Rocker Gesture:
-            ; hold RButton + click LButton): restore RIGHTDOWN before this button
-            ; in one ordered SendInput batch.
-            if (sameTarget) {
-                this.BeginRestore()
-                dragAction := this.FindPendingDrag()
-                if (dragAction != "")
-                    dragAction.otherEvents.Push({ button: buttonName, down: true })
-                return true
-            }
+        if (this.state = RButtonStateMachine.STATE_WAITING && !sameTarget) {
             this.state := RButtonStateMachine.STATE_CANCELED
             return false
         }
 
-        if (this.state = RButtonStateMachine.STATE_RESTORING) {
-            dragAction := this.FindPendingDrag()
-            if (dragAction != "") {
-                dragAction.otherEvents.Push({ button: buttonName, down: true })
-                return true
-            }
-            return false
+        if ((this.state = RButtonStateMachine.STATE_WAITING || this.state = RButtonStateMachine.STATE_SWITCHING)
+            && plain && this.IsSourceEligible(buttonName)) {
+            this.state := RButtonStateMachine.STATE_SWITCHING
+            this.swallowedOtherButtons[buttonName] := true
+            this.pendingActions.Push({ type: "OtherTriggerDown", sourceKey: buttonName, pressId: this.pressId, epoch: this.epoch })
+            return true
         }
 
-        if (this.state = RButtonStateMachine.STATE_SWITCHING) {
-            if (plain && this.IsSourceEligible(buttonName)) {
-                this.swallowedOtherButtons[buttonName] := true
-                this.pendingActions.Push({ type: "OtherTriggerDown", sourceKey: buttonName })
-                return true
-            }
+        ; Keep a rocker gesture in physical order, including an early RightUp.
+        if (this.state = RButtonStateMachine.STATE_WAITING)
+            this.BeginRestore()
+        if (this.state = RButtonStateMachine.STATE_RESTORING) {
+            this.pendingDrag.events.Push({ button: buttonName, down: true })
+            this.swallowedOtherButtons[buttonName] := this.pendingDrag
+            return true
         }
 
         return false
     }
 
     HandleOtherUp(buttonName) {
-        if (buttonName = "")
+        if !this.swallowedOtherButtons.Has(buttonName)
             return false
 
-        if (this.swallowedOtherButtons.Has(buttonName)) {
-            this.swallowedOtherButtons.Delete(buttonName)
+        drag := this.swallowedOtherButtons.Delete(buttonName)
+        if IsObject(drag)
+            drag.events.Push({ button: buttonName, down: false })
+        else
             this.pendingActions.Push({ type: "OtherTriggerUp", sourceKey: buttonName })
-            return true
-        }
-
-        if (this.state = RButtonStateMachine.STATE_RESTORING) {
-            dragAction := this.FindPendingDrag()
-            if (dragAction != "" && HasPendingOtherDown(dragAction.otherEvents, buttonName)) {
-                dragAction.otherEvents.Push({ button: buttonName, down: false })
-                return true
-            }
-        }
-
-        return false
+        return true
     }
 
     BeginRestore() {
         this.state := RButtonStateMachine.STATE_RESTORING
-        this.pendingActions.Push({
-            type: "Drag",
-            wheels: [],
-            otherEvents: [],
-            released: false
-        })
+        this.pendingDrag := { type: "Drag", events: [], epoch: this.epoch }
+        this.pendingActions.Push(this.pendingDrag)
     }
-
-    FindPendingDrag() {
-        idx := this.pendingActions.Length
-        while (idx >= 1) {
-            if (this.pendingActions[idx].type = "Drag")
-                return this.pendingActions[idx]
-            idx--
-        }
-        return ""
-    }
-}
-
-HasPendingOtherDown(otherEvents, buttonName) {
-    for _, ev in otherEvents {
-        if (ev.button = buttonName && ev.down)
-            return true
-    }
-    return false
-}
-
-ClearRButtonMap(mapObj) {
-    keys := []
-    for k, _ in mapObj
-        keys.Push(k)
-    for _, k in keys
-        mapObj.Delete(k)
 }
 
 ; ============================================================================
@@ -405,6 +362,8 @@ class RButtonWin32Hook {
     static LLMHF_LOWER_IL_INJECTED := 0x00000002
     ; ASCII "AHKM" tag used in SendInput dwExtraInfo to skip our own replays
     static EXTRA_INFO_MARK := 0x41484B4D
+    ; AutoHotkey v2 keyboard_mouse.h: KEY_IGNORE_LEVEL(0) on Send mouse targets.
+    static AHK_SEND_LEVEL_ZERO := 0xFFC3D44D
     ; Private app message used to drain queued actions outside WH_MOUSE_LL
     static WM_APP_WAKE := 0x8414
 
@@ -452,6 +411,8 @@ class RButtonWin32Hook {
         if (flags & RButtonWin32Hook.LLMHF_LOWER_IL_INJECTED)
             return false
         if (flags & RButtonWin32Hook.LLMHF_INJECTED) {
+            if ((extraInfo & 0xFFFFFFFF) = RButtonWin32Hook.AHK_SEND_LEVEL_ZERO)
+                return false
             return (msg = RButtonWin32Hook.WM_RBUTTONDOWN
                 || msg = RButtonWin32Hook.WM_RBUTTONUP
                 || msg = RButtonWin32Hook.WM_MOUSEWHEEL
@@ -474,23 +435,26 @@ class RButtonWin32Hook {
         ]
     }
 
-    static BuildDragBatch(action) {
-        batch := [{ flags: RButtonWin32Hook.MOUSEEVENTF_RIGHTDOWN, mouseData: 0 }]
-        for _, w in action.wheels {
-            flag := (w.axis = "H") ? RButtonWin32Hook.MOUSEEVENTF_HWHEEL : RButtonWin32Hook.MOUSEEVENTF_WHEEL
-            batch.Push({ flags: flag, mouseData: w.delta & 0xFFFFFFFF })
+    static BuildDragBatch(action, sentCount := 0) {
+        batch := []
+        if (!sentCount)
+            batch.Push({ flags: RButtonWin32Hook.MOUSEEVENTF_RIGHTDOWN, mouseData: 0 })
+        for index, ev in action.events {
+            if (index < sentCount)
+                continue
+            if ev.HasOwnProp("axis") {
+                flag := (ev.axis = "H") ? RButtonWin32Hook.MOUSEEVENTF_HWHEEL : RButtonWin32Hook.MOUSEEVENTF_WHEEL
+                batch.Push({ flags: flag, mouseData: ev.delta & 0xFFFFFFFF })
+            } else {
+                batch.Push(RButtonWin32Hook.MouseButtonToInput(ev.button, ev.down))
+            }
         }
-        for _, ev in action.otherEvents {
-            item := RButtonWin32Hook.MouseButtonToInput(ev.button, ev.down)
-            if (item != "")
-                batch.Push(item)
-        }
-        if (action.released)
-            batch.Push({ flags: RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, mouseData: 0 })
         return batch
     }
 
     static MouseButtonToInput(buttonName, isDown) {
+        if (buttonName = "RButton")
+            return { flags: isDown ? RButtonWin32Hook.MOUSEEVENTF_RIGHTDOWN : RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, mouseData: 0 }
         if (buttonName = "LButton")
             return { flags: isDown ? RButtonWin32Hook.MOUSEEVENTF_LEFTDOWN : RButtonWin32Hook.MOUSEEVENTF_LEFTUP, mouseData: 0 }
         if (buttonName = "MButton")
@@ -642,10 +606,15 @@ class RButtonWin32Hook {
 
     ; Lightweight foreground-change callback: never queries process paths here.
     WinEventProc(hWinEventHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTime) {
+        this.InvalidateForeground()
+    }
+
+    InvalidateForeground() {
         this.fgDirty := true
         this.fgHwnd := 0
         this.isOwn := false
         this.machine.Reset()
+        this.owner.OnDeferredRButtonEnd()
         this.PostWake()
     }
 
@@ -704,16 +673,15 @@ class RButtonWin32Hook {
 
         ; Detect stale foreground HWND before WinEvent fires (also clears stale isOwn)
         curFg := DllCall("User32\GetForegroundWindow", "Ptr")
-        if (curFg != this.fgHwnd) {
-            this.fgDirty := true
-            this.fgHwnd := 0
-            this.isOwn := false
-            this.machine.Reset()
-            this.PostWake()
-        }
+        if (curFg != this.fgHwnd)
+            this.InvalidateForeground()
 
         ; Never intercept while capturing keys or interacting with AHKeyMap's own GUI
         if (IsCapturing || this.isOwn) {
+            if (this.machine.IsPhysicallyHeld() || this.machine.HasPendingWork()) {
+                this.machine.Reset()
+                this.owner.OnDeferredRButtonEnd()
+            }
             ; If a physical RButtonDown was consumed earlier, still let state machine
             ; clean up matching RightUp/OtherUp safely.
             if (eventType != "RightUp" && eventType != "OtherUp")
@@ -741,7 +709,7 @@ class RButtonWin32Hook {
 
         ; Keep PathCEngine's RButton session synchronized when entering/leaving
         ; active hold so RButton + KeyboardKey combos and repeats work seamlessly.
-        if (beforeState != afterState) {
+        if (beforeState != afterState || (eventType = "RightDown" && consumed)) {
             if (afterState = RButtonStateMachine.STATE_WAITING)
                 this.owner.OnDeferredRButtonDown()
             else if (afterState = RButtonStateMachine.STATE_IDLE
@@ -762,26 +730,34 @@ class RButtonWin32Hook {
     PostWake() {
         if (this.wakePosted || !this.osHooksInstalled)
             return
-        this.wakePosted := true
-        DllCall("User32\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", RButtonWin32Hook.WM_APP_WAKE, "Ptr", 0, "Ptr", 0)
+        this.wakePosted := DllCall("User32\PostMessageW", "Ptr", A_ScriptHwnd, "UInt", RButtonWin32Hook.WM_APP_WAKE, "Ptr", 0, "Ptr", 0)
     }
 
     ; Runs outside WH_MOUSE_LL on AHK's main message loop: refreshes foreground
     ; scope/DPI when dirty and drains all queued SendInput / target-key actions.
     OnWakeMessage(wParam, lParam, msg, hwnd) {
-        this.wakePosted := false
-        if (!this.active)
-            return 0
-
-        if (this.fgDirty || this.fgHwnd != DllCall("User32\GetForegroundWindow", "Ptr"))
-            this.RefreshForeground()
-
-        this.DrainActions()
+        ; Keep the wake outstanding while SendInput can re-enter MouseProc.
+        try {
+            if (!this.active)
+                return 0
+            if (this.fgDirty || this.fgHwnd != DllCall("User32\GetForegroundWindow", "Ptr"))
+                this.RefreshForeground()
+            this.DrainActions()
+        } finally {
+            this.wakePosted := false
+            if (this.active && (this.fgDirty || this.machine.HasPendingWork()))
+                this.PostWake()
+        }
         return 0
     }
 
     DrainActions() {
         while (true) {
+            if (IsCapturing) {
+                this.machine.Reset()
+                this.owner.OnDeferredRButtonEnd()
+                break
+            }
             action := this.machine.PopAction()
             if (action = "")
                 break
@@ -792,47 +768,72 @@ class RButtonWin32Hook {
                 break
             }
 
+            if ((action.type = "Click" || action.type = "Drag") && this.osHooksInstalled
+                && RButtonWin32Hook.GetCursorRootWindow() != this.fgHwnd) {
+                if (action.type = "Drag")
+                    this.machine.Reset()
+                continue
+            }
             if (action.type = "Click") {
-                if (this.osHooksInstalled) {
-                    if (RButtonWin32Hook.GetCursorRootWindow() != this.fgHwnd)
-                        continue
-                }
                 batch := RButtonWin32Hook.BuildClickBatch()
                 sent := this.SendMouseBatch(batch)
                 if (sent = 1)
                     this.SendMouseBatch([{ flags: RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, mouseData: 0 }])
             } else if (action.type = "Drag") {
-                batch := RButtonWin32Hook.BuildDragBatch(action)
-                sent := this.SendMouseBatch(batch)
-                if (sent = batch.Length) {
-                    if (!action.released)
-                        this.machine.MarkDragSent()
-                } else if (sent > 0) {
-                    ; Partial SendInput recovery: ensure right button is released
-                    this.SendMouseBatch([{ flags: RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, mouseData: 0 }])
-                    this.machine.Reset()
-                }
-            } else if (action.type = "WheelTrigger") {
+                this.ReplayDrag(action)
+            } else if (action.type = "WheelTrigger" || action.type = "OtherTriggerDown") {
                 this.isSendingTarget := true
                 try {
-                    loop action.count {
+                    count := action.type = "WheelTrigger" ? action.count : 1
+                    loop count {
+                        if (!this.active || action.epoch != this.machine.epoch)
+                            break
                         if (this.osHooksInstalled && this.fgHwnd != DllCall("User32\GetForegroundWindow", "Ptr")) {
                             this.RefreshForeground()
                             return
                         }
-                        this.owner.DispatchRButtonWheel(action.sourceKey)
+                        this.owner.DispatchRButtonSource(action.sourceKey, action.pressId)
                     }
                 } finally {
                     this.isSendingTarget := false
                 }
-            } else if (action.type = "OtherTriggerDown") {
-                this.isSendingTarget := true
-                try this.owner.DispatchRButtonOtherDown(action.sourceKey)
-                finally this.isSendingTarget := false
             } else if (action.type = "OtherTriggerUp") {
                 this.owner.DispatchRButtonOtherUp(action.sourceKey)
             }
         }
+    }
+
+    ReplayDrag(action) {
+        sentCount := 0
+        ; A release can arrive during SendInput. Append it without replaying down twice.
+        while (sentCount < 1 + action.events.Length) {
+            batch := RButtonWin32Hook.BuildDragBatch(action, sentCount)
+            sent := this.SendMouseBatch(batch)
+            sentCount += sent
+            if (sent != batch.Length || action.epoch != this.machine.epoch) {
+                if (sentCount > 0)
+                    this.ReleaseReplayedButtons(action, sentCount)
+                if (action.epoch = this.machine.epoch)
+                    this.machine.Reset()
+                return
+            }
+        }
+        this.machine.MarkDragSent(action)
+    }
+
+    ReleaseReplayedButtons(action, sentCount) {
+        held := Map("RButton", true)
+        loop sentCount - 1 {
+            ev := action.events[A_Index]
+            if ev.HasOwnProp("button")
+                held[ev.button] := ev.down
+        }
+        releases := []
+        for button, down in held {
+            if (down)
+                releases.Push(RButtonWin32Hook.MouseButtonToInput(button, false))
+        }
+        this.SendMouseBatch(releases)
     }
 
     RefreshForeground() {
@@ -860,6 +861,7 @@ class RButtonWin32Hook {
 
     ; Headless refresh for unit/integration tests without OS hooks
     RefreshForegroundScopeOnly() {
+        this.owner.OnDeferredRButtonEnd()
         scope := this.owner.EvaluateRButtonScope()
         this.machine.SetFocus(scope.hasAny, scope.eligibleMouseSources, 4, 4)
     }
@@ -868,8 +870,8 @@ class RButtonWin32Hook {
         if (items.Length = 0)
             return 0
         if (this.sendMouseHook != "") {
-            this.sendMouseHook.Call(items)
-            return items.Length
+            result := this.sendMouseHook.Call(items)
+            return IsObject(result) && result.HasOwnProp("sent") ? result.sent : items.Length
         }
         if (__AHKM_TEST_MODE)
             return items.Length

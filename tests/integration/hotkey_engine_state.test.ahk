@@ -22,6 +22,13 @@ RegisterTest("Path C source key up stops repeat timers for matching mappings", T
 RegisterTest("Path C deferred RButton completion never sends Escape", Test_PathCEngine_ModUp_DoesNotSendEscapeAfterDeferredGesture)
 RegisterTest("Path C deferred RButton wheel pipeline dispatches target keys without Click or Escape", Test_PathCEngine_DeferredRButton_WheelAndClickPipeline)
 RegisterTest("Path C deferred RButton keyboard combo transitions state machine and keeps IsModHeld true", Test_PathCEngine_DeferredRButton_KeyboardComboAndRepeat)
+RegisterTest("Late mouse actions send once without reviving a released RButton", Test_DeferredReleaseBeforeDispatch)
+RegisterTest("Queued actions cannot attach to a later RButton press", Test_DeferredNewPressBeforeDispatch)
+RegisterTest("RButton wheel repeat is tied to the active press", Test_DeferredWheelRepeat)
+RegisterTest("Foreground changes immediately cancel keyboard combos and repeats", Test_DeferredFocusChange)
+RegisterTest("A release during drag replay sends exactly one matching up", Test_DragReleaseDuringReplay)
+RegisterTest("A partial drag replay releases only buttons that were inserted", Test_DragPartialReplay)
+RegisterTest("Failed drag replay cancels the press and lets unrelated input through", Test_DragFailedReplay)
 RegisterTest("Path C RButtonWin32Hook installs and uninstalls Win32 hooks cleanly", Test_RButtonWin32Hook_InstallAndUninstallSmoke)
 RegisterTest("Path C ModDown resets stale session before starting new one", Test_PathCEngine_ModDown_ResetsStaleSession)
 RegisterTest("Path C Commit registers routing hotkeys and Reset disables them again", Test_PathCEngine_CommitAndReset_RoundTrip)
@@ -329,6 +336,147 @@ Test_PathCEngine_DeferredRButton_KeyboardComboAndRepeat() {
 
     engine.Reset()
     DisableSendCapture()
+}
+
+Test_DeferredReleaseBeforeDispatch() {
+    engine := PathCEngine.Instance
+    engine.AddMapping(MakeMapping("RButton", "WheelUp", "^Tab", 0, 300, 50, 1), "Cfg|1", "Cfg", "")
+    engine.AddMapping(MakeMapping("RButton", "MButton", "^v", 1, 300, 50, 1), "Cfg|2", "Cfg", "")
+    engine.AddMapping(MakeMapping("RButton", "F14", "^c", 0, 300, 50, 1), "Cfg|3", "Cfg", "")
+    engine.rButtonHook.Activate(false)
+    EnableSendCapture()
+    machine := engine.rButtonHook.machine
+    AssertTrue(machine.OnMouseEvent("RightDown"))
+    engine.OnDeferredRButtonDown()
+    AssertTrue(machine.OnMouseEvent("Wheel", 0, 0, 120))
+    AssertTrue(machine.OnMouseEvent("OtherDown", 0, 0, 0, "MButton"))
+    AssertTrue(machine.OnMouseEvent("RightUp"))
+    engine.OnDeferredRButtonEnd()
+    engine.rButtonHook.DrainActions()
+
+    AssertEq(["^{Tab}", "^v"], CapturedSendKeys)
+    AssertEq("Idle", engine.GetSessionState("RButton"))
+    AssertEq(0, engine.repeatTimers.Count)
+    AssertTrue(machine.OnMouseEvent("OtherUp", 0, 0, 0, "MButton"))
+    engine.rButtonHook.DrainActions()
+    engine.OnSourceDown("F14")
+    AssertEq("{F14}", CapturedSendKeys[3])
+}
+
+Test_DeferredNewPressBeforeDispatch() {
+    engine := PathCEngine.Instance
+    engine.AddMapping(MakeMapping("RButton", "WheelDown", "^Tab", 1, 300, 50, 1), "Cfg|1", "Cfg", "")
+    engine.rButtonHook.Activate(false)
+    EnableSendCapture()
+    machine := engine.rButtonHook.machine
+    machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    machine.OnMouseEvent("Wheel", 0, 0, -240)
+    machine.OnMouseEvent("RightUp")
+    engine.OnDeferredRButtonEnd()
+    machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    engine.rButtonHook.DrainActions()
+
+    AssertEq(["^{Tab}", "^{Tab}"], CapturedSendKeys)
+    AssertEq("HeldNoCombo", engine.GetSessionState("RButton"))
+    AssertEq(0, engine.repeatTimers.Count)
+}
+
+Test_DeferredWheelRepeat() {
+    engine := PathCEngine.Instance
+    engine.AddMapping(MakeMapping("RButton", "WheelUp", "^Tab", 1, 300, 50, 1), "Cfg|1", "Cfg", "")
+    engine.rButtonHook.Activate(false)
+    EnableSendCapture()
+    machine := engine.rButtonHook.machine
+    machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    machine.OnMouseEvent("Wheel", 0, 0, 240)
+    engine.rButtonHook.DrainActions()
+    AssertEq(["^{Tab}", "^{Tab}"], CapturedSendKeys)
+    AssertEq(1, engine.repeatTimers.Count)
+    machine.OnMouseEvent("RightUp")
+    engine.OnDeferredRButtonEnd()
+    AssertEq(0, engine.repeatTimers.Count)
+}
+
+Test_DeferredFocusChange() {
+    engine := PathCEngine.Instance
+    engine.AddMapping(MakeMapping("RButton", "F14", "^v", 1, 300, 50, 1), "Cfg|1", "Cfg", "")
+    hook := engine.rButtonHook
+    hook.Activate(false)
+    EnableSendCapture()
+    hook.machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    engine.OnSourceDown("F14")
+    hook.WinEventProc(0, 3, 0, 0, 0, 0, 0)
+
+    AssertEq("Idle", engine.GetSessionState("RButton"))
+    AssertEq(0, engine.repeatTimers.Count)
+    engine.OnSourceDown("F14")
+    AssertEq(["^v", "{F14}"], CapturedSendKeys)
+    AssertTrue(hook.machine.OnMouseEvent("RightUp"))
+}
+
+Test_DragReleaseDuringReplay() {
+    engine := PathCEngine.Instance
+    hook := engine.rButtonHook
+    hook.machine.SetFocus(true)
+    batches := []
+    hook.sendMouseHook := RecordBatch
+    RecordBatch(items) {
+        batches.Push(items)
+        if (batches.Length = 1)
+            AssertTrue(hook.machine.OnMouseEvent("RightUp", 10, 0))
+    }
+    hook.machine.OnMouseEvent("RightDown")
+    hook.machine.OnMouseEvent("Move", 10, 0)
+    try {
+        hook.DrainActions()
+        AssertEq(2, batches.Length)
+        AssertEq(1, batches[2].Length)
+        AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, batches[2][1].flags)
+        AssertEq("Idle", hook.machine.state)
+    } finally {
+        hook.sendMouseHook := ""
+    }
+}
+
+Test_DragPartialReplay() {
+    hook := PathCEngine.Instance.rButtonHook
+    hook.machine.SetFocus(true)
+    batches := []
+    hook.sendMouseHook := (items) => (batches.Push(items), { sent: 2 })
+    hook.machine.OnMouseEvent("RightDown")
+    hook.machine.OnMouseEvent("OtherDown", 0, 0, 0, "LButton")
+    hook.machine.OnMouseEvent("OtherDown", 0, 0, 0, "XButton1")
+    try {
+        hook.DrainActions()
+        AssertEq(2, batches.Length)
+        AssertEq(2, batches[2].Length)
+        flags := [batches[2][1].flags, batches[2][2].flags]
+        AssertArrayContains(flags, RButtonWin32Hook.MOUSEEVENTF_LEFTUP)
+        AssertArrayContains(flags, RButtonWin32Hook.MOUSEEVENTF_RIGHTUP)
+        AssertEq("Canceled", hook.machine.state)
+    } finally {
+        hook.sendMouseHook := ""
+    }
+}
+
+Test_DragFailedReplay() {
+    hook := PathCEngine.Instance.rButtonHook
+    hook.machine.SetFocus(true)
+    hook.sendMouseHook := (items) => { sent: 0 }
+    hook.machine.OnMouseEvent("RightDown")
+    hook.machine.OnMouseEvent("Move", 10, 0)
+    try {
+        hook.DrainActions()
+        AssertEq("Canceled", hook.machine.state)
+        AssertFalse(hook.machine.OnMouseEvent("Wheel", 10, 0, 120))
+        AssertTrue(hook.machine.OnMouseEvent("RightUp", 10, 0))
+    } finally {
+        hook.sendMouseHook := ""
+    }
 }
 
 Test_RButtonWin32Hook_InstallAndUninstallSmoke() {

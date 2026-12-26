@@ -131,12 +131,14 @@ UnregisterAllHotkeys() {
         hotkeysSnapshot.Push({ checker: checkerVal, key: keyVal, keyUp: keyUpVal })
     }
 
-    ; Clear global state immediately so later logic does not hold stale references
+    ; Cancel both the delayed start and the repeating callback before IDs are reused.
+    for idx in HoldTimers.Clone()
+        StopHoldTimer(idx)
+
     HotIf()
-    global ActiveHotkeys := []
-    global InterceptModKeys := Map()
-    global HoldTimers := Map()
-    global AllProcessCheckers := []
+    ActiveHotkeys.Length := 0
+    InterceptModKeys.Clear()
+    AllProcessCheckers.Length := 0
 
     ; Path C hotkeys and state are owned by the Path C engine
     PathCEngine.Instance.Reset()
@@ -583,7 +585,7 @@ HoldDownCallback(targetKey, repeatDelay, repeatInterval, idx, sourceKey, *) {
 }
 
 StartRepeat(idx, timerFn, interval, *) {
-    if (HoldTimers.Has(idx) && HoldTimers[idx].active)
+    if (HoldTimers.Has(idx) && HoldTimers[idx].fn = timerFn && HoldTimers[idx].active)
         SetTimer(timerFn, interval)
 }
 

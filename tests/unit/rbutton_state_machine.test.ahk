@@ -16,6 +16,7 @@ RegisterTest("Horizontal wheel supports WheelLeft/WheelRight and resets remainde
 RegisterTest("Exceeding drag threshold restores Drag and passes through subsequent move, wheel, and release", Test_DragThreshold_RestoresAndPassesThrough)
 RegisterTest("Fast flick batches drag, wheel, and early release in order", Test_FastFlick_BatchesDragWheelAndRelease)
 RegisterTest("Unmapped other button during Waiting preserves RIGHTDOWN before LBUTTONDOWN for rocker gestures", Test_RockerGesture_OrdersRightDownBeforeLeftDown)
+RegisterTest("A queued rocker gesture preserves wheel and release order", Test_RockerGesture_InterleavedWheelAndRelease)
 RegisterTest("Mapped other mouse button during Waiting triggers combo and suppresses both Up events", Test_MappedOtherMouseButton_TriggersAndSuppressesUp)
 RegisterTest("Unbound wheel direction during Waiting restores right-drag with that wheel event", Test_UnboundWheelDirection_RestoresRightDrag)
 RegisterTest("Reset mid-hold cancels session, swallows orphan RightUp, and self-heals on fresh RightDown", Test_ResetMidHold_CancelsAndSelfHeals)
@@ -146,8 +147,7 @@ Test_DragThreshold_RestoresAndPassesThrough() {
 
     drag := m.PopAction()
     AssertEq("Drag", drag.type)
-    AssertFalse(drag.released)
-    AssertEq(0, drag.wheels.Length)
+    AssertEq(0, drag.events.Length)
 
     ; After SendInput delivers RIGHTDOWN, state returns to Idle so everything passes through
     m.MarkDragSent()
@@ -172,9 +172,10 @@ Test_FastFlick_BatchesDragWheelAndRelease() {
 
     drag := m.PopAction()
     AssertEq("Drag", drag.type)
-    AssertTrue(drag.released)
-    AssertEq(1, drag.wheels.Length)
-    AssertEq(-120, drag.wheels[1].delta)
+    AssertEq(2, drag.events.Length)
+    AssertEq(-120, drag.events[1].delta)
+    AssertEq("RButton", drag.events[2].button)
+    AssertFalse(drag.events[2].down)
     AssertEq("", m.PopAction())
 }
 
@@ -191,12 +192,11 @@ Test_RockerGesture_OrdersRightDownBeforeLeftDown() {
 
     drag := m.PopAction()
     AssertEq("Drag", drag.type)
-    AssertTrue(drag.released)
-    AssertEq(2, drag.otherEvents.Length)
-    AssertEq("LButton", drag.otherEvents[1].button)
-    AssertTrue(drag.otherEvents[1].down)
-    AssertEq("LButton", drag.otherEvents[2].button)
-    AssertFalse(drag.otherEvents[2].down)
+    AssertEq(3, drag.events.Length)
+    AssertEq("LButton", drag.events[1].button)
+    AssertTrue(drag.events[1].down)
+    AssertEq("LButton", drag.events[2].button)
+    AssertFalse(drag.events[2].down)
 
     batch := RButtonWin32Hook.BuildDragBatch(drag)
     AssertEq(4, batch.Length)
@@ -204,6 +204,23 @@ Test_RockerGesture_OrdersRightDownBeforeLeftDown() {
     AssertEq(RButtonWin32Hook.MOUSEEVENTF_LEFTDOWN, batch[2].flags)
     AssertEq(RButtonWin32Hook.MOUSEEVENTF_LEFTUP, batch[3].flags)
     AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, batch[4].flags)
+}
+
+Test_RockerGesture_InterleavedWheelAndRelease() {
+    m := MakeWheelMachine()
+    m.OnMouseEvent("RightDown")
+    AssertTrue(m.OnMouseEvent("OtherDown", 0, 0, 0, "LButton"))
+    AssertTrue(m.OnMouseEvent("Wheel", 0, 0, 120))
+    AssertTrue(m.OnMouseEvent("RightUp"))
+    AssertTrue(m.OnMouseEvent("OtherUp", 0, 0, 0, "LButton"))
+
+    batch := RButtonWin32Hook.BuildDragBatch(m.PopAction())
+    AssertEq(5, batch.Length)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTDOWN, batch[1].flags)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_LEFTDOWN, batch[2].flags)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_WHEEL, batch[3].flags)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, batch[4].flags)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_LEFTUP, batch[5].flags)
 }
 
 Test_MappedOtherMouseButton_TriggersAndSuppressesUp() {
@@ -237,9 +254,8 @@ Test_UnboundWheelDirection_RestoresRightDrag() {
 
     drag := m.PopAction()
     AssertEq("Drag", drag.type)
-    AssertFalse(drag.released)
-    AssertEq(1, drag.wheels.Length)
-    AssertEq(-120, drag.wheels[1].delta)
+    AssertEq(1, drag.events.Length)
+    AssertEq(-120, drag.events[1].delta)
 
     m.MarkDragSent()
     AssertFalse(m.OnMouseEvent("RightUp", 0, 0))
@@ -322,6 +338,8 @@ Test_AcceptMouse_FilteringRules() {
     AssertFalse(RButtonWin32Hook.AcceptMouse(RButtonWin32Hook.LLMHF_INJECTED, 0, RButtonWin32Hook.WM_MOUSEMOVE))
 
     ; Own SendInput mark is always skipped (prevents recursion)
+    AssertFalse(RButtonWin32Hook.AcceptMouse(1, 0xFFC3D44D, RButtonWin32Hook.WM_MOUSEWHEEL))
+    AssertFalse(RButtonWin32Hook.AcceptMouse(1, 0xFFC3D44D, RButtonWin32Hook.WM_RBUTTONDOWN))
     AssertFalse(RButtonWin32Hook.AcceptMouse(RButtonWin32Hook.LLMHF_INJECTED, RButtonWin32Hook.EXTRA_INFO_MARK, RButtonWin32Hook.WM_RBUTTONDOWN))
     AssertFalse(RButtonWin32Hook.AcceptMouse(0, RButtonWin32Hook.EXTRA_INFO_MARK, RButtonWin32Hook.WM_RBUTTONUP))
 
@@ -344,9 +362,7 @@ Test_BuildBatches_Order() {
 
     dragAction := {
         type: "Drag",
-        wheels: [{ axis: "V", delta: -120 }, { axis: "H", delta: 120 }],
-        otherEvents: [],
-        released: true
+        events: [{ axis: "V", delta: -120 }, { axis: "H", delta: 120 }, { button: "RButton", down: false }]
     }
     dragBatch := RButtonWin32Hook.BuildDragBatch(dragAction)
     AssertEq(4, dragBatch.Length)

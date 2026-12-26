@@ -15,12 +15,30 @@ RegisterTest("HoldUpCallback stops and removes the repeat timer", Test_PathA_Hol
 RegisterTest("RestoreModKeyCallback sends keyboard modifier via DispatchSend", Test_PathB_RestoreModKey_SendsKeyboardModifier)
 RegisterTest("RestoreModKeyCallback skips mouse modifier keys (BUG-010 regression)", Test_PathB_RestoreModKey_SkipsMouseModifier)
 RegisterTest("Hold repeat timer lifecycle: create on down, remove on up", Test_PathB_ComboHoldRepeat_TimerLifecycle)
+RegisterTest("Reload stops running hold timers before reusing mapping IDs", Test_ReloadStopsRunningTimers)
 
 RunRegisteredTests()
 
 ; ============================================================================
 ; Test implementations
 ; ============================================================================
+
+Test_ReloadStopsRunningTimers() {
+    EnableSendCapture()
+    idx := "Cfg|1"
+    HoldDownCallback("^v", 500, 20, idx, "WheelUp")
+    old := HoldTimers[idx]
+    try {
+        StartRepeat(idx, old.fn, old.interval)
+        ReloadAllHotkeys()
+        Sleep 80
+        AssertEq(["^v"], CapturedSendKeys)
+        AssertFalse(old.active)
+    } finally {
+        SetTimer(old.fn, 0)
+        SetTimer(old.startFn, 0)
+    }
+}
 
 Test_PathA_SendKeyCallback_DispatchesTarget() {
     EnableSendCapture()

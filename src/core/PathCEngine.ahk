@@ -305,22 +305,9 @@ class PathCEngine {
                 if !this.IsMappingActive(m)
                     continue
 
-                ; Mark this session as a gesture session
-                session.state := PathCEngine.STATE_GESTURE_ACTIVE
-                session.isGesture := true
                 if (modKey = "RButton" && this.rButtonHook.IsDeferredActive())
                     this.rButtonHook.machine.NotifyExternalCombo()
-
-                if (m.holdRepeat) {
-                    this.StartMappingRepeat(m, modKey, sourceKey)
-                    session.repeatMappings[m.id] := true
-
-                    if !session.activeSources.Has(sourceKey)
-                        session.activeSources[sourceKey] := []
-                    session.activeSources[sourceKey].Push(m.id)
-                } else {
-                    DispatchSend(KeyToSendFormat(m.targetKey))
-                }
+                this.TriggerMapping(session, m)
 
                 handled := true
                 break
@@ -336,21 +323,36 @@ class PathCEngine {
         }
     }
 
+    TriggerMapping(session, m) {
+        session.state := PathCEngine.STATE_GESTURE_ACTIVE
+        session.isGesture := true
+        if (!m.holdRepeat) {
+            DispatchSend(KeyToSendFormat(m.targetKey))
+            return
+        }
+
+        ; A repeating key or wheel can fire many times before a single release.
+        session.repeatMappings[m.id] := true
+        if !session.activeSources.Has(m.sourceKey)
+            session.activeSources[m.sourceKey] := Map()
+        session.activeSources[m.sourceKey][m.id] := true
+        this.StartMappingRepeat(m, m.modKey, m.sourceKey)
+    }
+
     ; Source-key up (shared entry point, only for keys that support Up)
     OnSourceUp(sourceKey, *) {
         for modKey, session in this.sessions {
-            if (session.state = PathCEngine.STATE_IDLE)
-                continue
-            if !session.activeSources.Has(sourceKey)
-                continue
+            this.StopSourceRepeats(session, sourceKey)
+        }
+    }
 
-            ids := session.activeSources[sourceKey]
-            for _, mappingId in ids {
-                this.StopMappingRepeat(mappingId)
-                if (session.repeatMappings.Has(mappingId))
-                    session.repeatMappings.Delete(mappingId)
-            }
-            session.activeSources.Delete(sourceKey)
+    StopSourceRepeats(session, sourceKey) {
+        if !session.activeSources.Has(sourceKey)
+            return
+        for mappingId in session.activeSources.Delete(sourceKey) {
+            this.StopMappingRepeat(mappingId)
+            if session.repeatMappings.Has(mappingId)
+                session.repeatMappings.Delete(mappingId)
         }
     }
 
@@ -419,79 +421,37 @@ class PathCEngine {
     }
 
     OnDeferredRButtonDown() {
-        if (this.sessions.Has("RButton") && this.sessions["RButton"].state != PathCEngine.STATE_IDLE)
-            this.EndSession("RButton")
-
-        session := this.GetSession("RButton")
-        session.Reset()
-        session.state := PathCEngine.STATE_HELD_NO_COMBO
+        this.OnModDown("RButton")
     }
 
     OnDeferredRButtonEnd() {
         this.EndSession("RButton")
     }
 
-    DispatchRButtonWheel(sourceKey) {
+    DispatchRButtonSource(sourceKey, pressId) {
         key := "RButton|" sourceKey
         if !this.mappingByModSource.Has(key)
             return false
 
-        mappings := this.mappingByModSource[key]
-        for _, m in mappings {
+        for _, m in this.mappingByModSource[key] {
             if !this.IsMappingActive(m)
                 continue
 
-            session := this.GetSession("RButton")
-            session.state := PathCEngine.STATE_GESTURE_ACTIVE
-            session.isGesture := true
-            DispatchSend(KeyToSendFormat(m.targetKey))
-            return true
-        }
-        return false
-    }
-
-    DispatchRButtonOtherDown(sourceKey) {
-        key := "RButton|" sourceKey
-        if !this.mappingByModSource.Has(key)
-            return false
-
-        mappings := this.mappingByModSource[key]
-        for _, m in mappings {
-            if !this.IsMappingActive(m)
-                continue
-
-            session := this.GetSession("RButton")
-            session.state := PathCEngine.STATE_GESTURE_ACTIVE
-            session.isGesture := true
-
-            if (m.holdRepeat) {
-                this.StartMappingRepeat(m, "RButton", sourceKey)
-                session.repeatMappings[m.id] := true
-                if !session.activeSources.Has(sourceKey)
-                    session.activeSources[sourceKey] := []
-                session.activeSources[sourceKey].Push(m.id)
-            } else {
+            ; A completed press still owes one send per notch, but it can no
+            ; longer own a repeat timer or mutate the next press's session.
+            machine := this.rButtonHook.machine
+            if (pressId = machine.pressId && machine.state = RButtonStateMachine.STATE_SWITCHING)
+                this.TriggerMapping(this.GetSession("RButton"), m)
+            else
                 DispatchSend(KeyToSendFormat(m.targetKey))
-            }
             return true
         }
         return false
     }
 
     DispatchRButtonOtherUp(sourceKey) {
-        if !this.sessions.Has("RButton")
-            return
-        session := this.sessions["RButton"]
-        if !session.activeSources.Has(sourceKey)
-            return
-
-        ids := session.activeSources[sourceKey]
-        for _, mappingId in ids {
-            this.StopMappingRepeat(mappingId)
-            if (session.repeatMappings.Has(mappingId))
-                session.repeatMappings.Delete(mappingId)
-        }
-        session.activeSources.Delete(sourceKey)
+        if this.sessions.Has("RButton")
+            this.StopSourceRepeats(this.sessions["RButton"], sourceKey)
     }
 
     IsModHeld(modKey) {
@@ -547,16 +507,15 @@ class PathCEngine {
         ; Defensive cleanup: stop any existing timer to avoid orphan timers on re-entry
         this.StopMappingRepeat(idx)
 
-        DispatchSend(sendKey)
-
         timerFn := ObjBindMethod(this, "OnRepeatTick", sendKey, sourceKey, idx, modKey)
         startFn := ObjBindMethod(this, "OnRepeatStart", idx, timerFn, mapping.repeatInterval)
         this.repeatTimers[idx] := { fn: timerFn, startFn: startFn, interval: mapping.repeatInterval, active: true }
         SetTimer(startFn, -mapping.repeatDelay)
+        DispatchSend(sendKey)
     }
 
     OnRepeatStart(idx, timerFn, interval, *) {
-        if (this.repeatTimers.Has(idx) && this.repeatTimers[idx].active)
+        if (this.repeatTimers.Has(idx) && this.repeatTimers[idx].fn = timerFn && this.repeatTimers[idx].active)
             SetTimer(timerFn, interval)
     }
 
