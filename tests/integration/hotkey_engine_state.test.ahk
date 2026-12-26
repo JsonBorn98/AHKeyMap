@@ -19,7 +19,10 @@ RegisterTest("Path C AddMapping ignores mappings that are not passthrough combos
 RegisterTest("Path C routed mappings dispatch target keys and mark the session as a gesture", Test_PathCEngine_SourceDown_DispatchesMappedTarget)
 RegisterTest("Path C wheel mappings dispatch target keys and mark the session as a gesture", Test_PathCEngine_WheelSourceDown_DispatchesMappedTarget)
 RegisterTest("Path C source key up stops repeat timers for matching mappings", Test_PathCEngine_SourceUp_StopsActiveRepeats)
-RegisterTest("Path C gesture completion dismisses the RButton menu with Escape", Test_PathCEngine_ModUp_DismissesContextMenuAfterGesture)
+RegisterTest("Path C deferred RButton completion never sends Escape", Test_PathCEngine_ModUp_DoesNotSendEscapeAfterDeferredGesture)
+RegisterTest("Path C deferred RButton wheel pipeline dispatches target keys without Click or Escape", Test_PathCEngine_DeferredRButton_WheelAndClickPipeline)
+RegisterTest("Path C deferred RButton keyboard combo transitions state machine and keeps IsModHeld true", Test_PathCEngine_DeferredRButton_KeyboardComboAndRepeat)
+RegisterTest("Path C RButtonWin32Hook installs and uninstalls Win32 hooks cleanly", Test_RButtonWin32Hook_InstallAndUninstallSmoke)
 RegisterTest("Path C ModDown resets stale session before starting new one", Test_PathCEngine_ModDown_ResetsStaleSession)
 RegisterTest("Path C Commit registers routing hotkeys and Reset disables them again", Test_PathCEngine_CommitAndReset_RoundTrip)
 RegisterTest("Path C Commit reports registration failures through its return value", Test_PathCEngine_Commit_ReportsRegErrors)
@@ -221,7 +224,7 @@ Test_PathCEngine_SourceUp_StopsActiveRepeats() {
     AssertEq("Idle", engine.GetSessionState("RButton"))
 }
 
-Test_PathCEngine_ModUp_DismissesContextMenuAfterGesture() {
+Test_PathCEngine_ModUp_DoesNotSendEscapeAfterDeferredGesture() {
     engine := PathCEngine()
     engine.AddMapping(MakeMapping("RButton", "F13", "^c", 0, 300, 50, 1), "Cfg|1", "Cfg", "")
     engine.OnModDown("RButton")
@@ -232,9 +235,115 @@ Test_PathCEngine_ModUp_DismissesContextMenuAfterGesture() {
     AssertEq("GestureActive", engine.GetSessionState("RButton"))
 
     engine.OnModUp("RButton")
-    WaitForCapturedSend("{Escape}", 400)
+    Sleep 60
 
     AssertEq("Idle", engine.GetSessionState("RButton"))
+    AssertFalse(HasCapturedSend("{Escape}"))
+    AssertEq(1, CapturedSendKeys.Length)
+}
+
+Test_PathCEngine_DeferredRButton_WheelAndClickPipeline() {
+    engine := PathCEngine()
+    cfg := BuildConfigRecord("BrowserCfg", "include", "msedge.exe")
+    checker := MakeProcessChecker(cfg)
+    engine.AddMapping(MakeMapping("RButton", "WheelDown", "^Tab", 0, 300, 50, 1), "BrowserCfg|1", "BrowserCfg", checker)
+    engine.AddMapping(MakeMapping("RButton", "WheelUp", "^+Tab", 0, 300, 50, 1), "BrowserCfg|2", "BrowserCfg", checker)
+
+    SetForegroundProcess("msedge.exe")
+    regErrors := engine.Commit()
+    AssertEq(0, regErrors.Length)
+    AssertTrue(engine.rButtonHook.IsDeferredActive())
+
+    ; Capture replayed SendInput batches without touching the host desktop
+    sentBatches := []
+    engine.rButtonHook.sendMouseHook := (items) => sentBatches.Push(items)
+    EnableSendCapture()
+
+    ; 1) RButton + WheelDown -> Ctrl+Tab, zero Click replay, zero Escape
+    m := engine.rButtonHook.machine
+    AssertTrue(m.OnMouseEvent("RightDown", 100, 100))
+    AssertTrue(m.OnMouseEvent("Wheel", 100, 100, -120))
+    engine.rButtonHook.DrainActions()
+    AssertTrue(m.OnMouseEvent("RightUp", 100, 100))
+    engine.rButtonHook.DrainActions()
+
+    AssertEq(1, CapturedSendKeys.Length)
+    AssertEq("^{Tab}", CapturedSendKeys[1])
+    AssertEq(0, sentBatches.Length)
+    AssertFalse(HasCapturedSend("{Escape}"))
+
+    ; 2) Pure right-click -> atomic Click batch [RIGHTDOWN, RIGHTUP]
+    AssertTrue(m.OnMouseEvent("RightDown", 100, 100))
+    AssertTrue(m.OnMouseEvent("RightUp", 101, 101))
+    engine.rButtonHook.DrainActions()
+
+    AssertEq(1, sentBatches.Length)
+    AssertEq(2, sentBatches[1].Length)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTDOWN, sentBatches[1][1].flags)
+    AssertEq(RButtonWin32Hook.MOUSEEVENTF_RIGHTUP, sentBatches[1][2].flags)
+
+    ; 3) Out-of-scope foreground process -> RightDown passes through untouched
+    SetForegroundProcess("notepad.exe")
+    engine.rButtonHook.RefreshForegroundScopeOnly()
+    AssertFalse(m.OnMouseEvent("RightDown", 100, 100))
+    AssertEq("Idle", m.state)
+
+    engine.Reset()
+    DisableSendCapture()
+}
+
+Test_PathCEngine_DeferredRButton_KeyboardComboAndRepeat() {
+    engine := PathCEngine()
+    engine.AddMapping(MakeMapping("RButton", "F14", "^v", 1, 150, 50, 1), "Cfg|1", "Cfg", "")
+    regErrors := engine.Commit()
+    AssertEq(0, regErrors.Length)
+
+    sentBatches := []
+    engine.rButtonHook.sendMouseHook := (items) => sentBatches.Push(items)
+    EnableSendCapture()
+
+    ; Simulate deferred RButtonDown via state machine + PathCEngine bridge
+    m := engine.rButtonHook.machine
+    AssertTrue(m.OnMouseEvent("RightDown", 50, 50))
+    engine.OnDeferredRButtonDown()
+    AssertEq("HeldNoCombo", engine.GetSessionState("RButton"))
+    AssertTrue(engine.IsModHeld("RButton"))
+
+    ; Press mapped keyboard key while RButton is held -> switches machine to Switching
+    engine.OnSourceDown("F14")
+    AssertEq("Switching", m.state)
+    AssertEq("GestureActive", engine.GetSessionState("RButton"))
+    AssertEq(1, CapturedSendKeys.Length)
+    AssertEq("^v", CapturedSendKeys[1])
+
+    ; Release RButton -> swallows Up, ends session & repeat timers, zero Click/Escape
+    AssertTrue(m.OnMouseEvent("RightUp", 50, 50))
+    engine.OnDeferredRButtonEnd()
+    engine.rButtonHook.DrainActions()
+
+    AssertEq("Idle", m.state)
+    AssertEq("Idle", engine.GetSessionState("RButton"))
+    AssertFalse(engine.IsModHeld("RButton"))
+    AssertEq(0, sentBatches.Length)
+    AssertFalse(HasCapturedSend("{Escape}"))
+
+    engine.Reset()
+    DisableSendCapture()
+}
+
+Test_RButtonWin32Hook_InstallAndUninstallSmoke() {
+    engine := PathCEngine()
+    engine.AddMapping(MakeMapping("RButton", "WheelDown", "^Tab", 0, 300, 50, 1), "Cfg|1", "Cfg", "")
+
+    AssertTrue(engine.rButtonHook.Activate(true))
+    AssertTrue(engine.rButtonHook.osHooksInstalled)
+    AssertTrue(engine.rButtonHook.hMouseHook != 0)
+    AssertTrue(engine.rButtonHook.hWinEventHook != 0)
+
+    engine.Reset()
+    AssertFalse(engine.rButtonHook.osHooksInstalled)
+    AssertEq(0, engine.rButtonHook.hMouseHook)
+    AssertEq(0, engine.rButtonHook.hWinEventHook)
 }
 
 Test_PathCEngine_ModDown_ResetsStaleSession() {

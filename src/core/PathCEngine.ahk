@@ -1,11 +1,9 @@
 ; ============================================================================
 ; AHKeyMap - Path C engine module
 ; Owns the passthrough-combo state machine, unified event routing, repeat
-; timers, wheel routing, and the hotkey registration for Path C mappings.
+; timers, wheel routing, deferred RButton WH_MOUSE_LL integration, and the
+; hotkey registration for Path C mappings.
 ; ============================================================================
-
-; Globals shared across modules
-global CONTEXT_MENU_DISMISS_DELAY
 
 ; For Path C, only register Up hotkeys on source keys that support key-up
 SupportsKeyUpHotkey(hotkeyName) {
@@ -15,6 +13,18 @@ SupportsKeyUpHotkey(hotkeyName) {
 IsWheelSourceKey(sourceKey) {
     baseKey := RegExReplace(sourceKey, "^[~*$+!#^]+", "")
     return RegExMatch(baseKey, "^Wheel")
+}
+
+; Source keys handled directly inside RButtonWin32Hook's WH_MOUSE_LL callback
+IsHookManagedRButtonSource(sourceKey) {
+    return (sourceKey = "WheelUp"
+        || sourceKey = "WheelDown"
+        || sourceKey = "WheelLeft"
+        || sourceKey = "WheelRight"
+        || sourceKey = "LButton"
+        || sourceKey = "MButton"
+        || sourceKey = "XButton1"
+        || sourceKey = "XButton2")
 }
 
 ; ============================================================================
@@ -77,6 +87,8 @@ class PathCEngine {
         this.registrations := []
         ; mapping.id -> {fn, startFn, interval, active} repeat timers
         this.repeatTimers := Map()
+        ; Deferred WH_MOUSE_LL state machine/adapter for Path C RButton combos
+        this.rButtonHook := RButtonWin32Hook(this)
     }
 
     ; ------------------------------------------------------------------------
@@ -120,9 +132,13 @@ class PathCEngine {
     ; Returns the array of hotkey names that failed registration
     Commit() {
         regErrors := []
-        ; Modifiers: keyboard/mouse keys all use "~modKey" / "~modKey Up" to pass through events
+        hasDeferredRButton := this.modsUsed.Has("RButton")
+
+        ; Non-RButton modifiers use "~modKey" / "~modKey Up" passthrough hotkeys.
+        ; RButton is activated AFTER all Hotkey() calls below so its WH_MOUSE_LL
+        ; sits ahead of AHK's own mouse hook in Windows' LIFO hook chain.
         for modKey, _ in this.modsUsed {
-            if (modKey = "")
+            if (modKey = "" || modKey = "RButton")
                 continue
 
             downHk := "~" modKey
@@ -140,9 +156,14 @@ class PathCEngine {
             this.registrations.Push({ checker: "", key: downHk, keyUp: upHk })
         }
 
-        ; Source keys: listen centrally and let Path C decide what to trigger
+        ; Source keys: listen centrally and let Path C decide what to trigger.
+        ; Mouse sources used exclusively under RButton are handled inside
+        ; RButtonWin32Hook directly and do not need AHK Hotkey() bindings.
         for sourceKey, _ in this.sourceKeysUsed {
             if (sourceKey = "")
+                continue
+
+            if (hasDeferredRButton && IsHookManagedRButtonSource(sourceKey) && !this.HasNonRButtonMappingForSource(sourceKey))
                 continue
 
             sourceHotkey := SubStr(sourceKey, 1, 1) = "*" ? sourceKey : "*" sourceKey
@@ -184,11 +205,21 @@ class PathCEngine {
         }
 
         HotIf()
+
+        ; Install deferred RButton WH_MOUSE_LL last so it runs before AHK's mouse hook
+        if (hasDeferredRButton) {
+            if !this.rButtonHook.Activate()
+                regErrors.Push("~RButton")
+        }
+
         return regErrors
     }
 
     ; Disable all engine-owned hotkeys, stop repeats, and clear all state
     Reset() {
+        ; Uninstall deferred RButton WH_MOUSE_LL hooks and clear its state first
+        this.rButtonHook.Deactivate()
+
         ; Stop all repeat timers owned by this engine
         timerIds := []
         for mappingId, _ in this.repeatTimers
@@ -250,19 +281,9 @@ class PathCEngine {
             return
         }
 
-        isGesture := session.isGesture
-
-        ; For RButton, only dismiss a possible context menu if this session actually triggered a Path C gesture.
-        ; Sending Escape keeps browser-style right-button gestures usable.
-        if (modKey = "RButton" && isGesture) {
-            SetTimer(ObjBindMethod(this, "DismissContextMenu"), -CONTEXT_MENU_DISMISS_DELAY)
-        }
-
+        ; Deferred WH_MOUSE_LL suppresses RButtonUp directly on combo completion,
+        ; so no Escape-based context-menu dismissal is needed.
         this.EndSession(modKey)
-    }
-
-    DismissContextMenu(*) {
-        DispatchSend("{Escape}")
     }
 
     ; Source-key down (shared entry point)
@@ -287,6 +308,8 @@ class PathCEngine {
                 ; Mark this session as a gesture session
                 session.state := PathCEngine.STATE_GESTURE_ACTIVE
                 session.isGesture := true
+                if (modKey = "RButton" && this.rButtonHook.IsDeferredActive())
+                    this.rButtonHook.machine.NotifyExternalCombo()
 
                 if (m.holdRepeat) {
                     this.StartMappingRepeat(m, modKey, sourceKey)
@@ -363,6 +386,123 @@ class PathCEngine {
     }
 
     ; ------------------------------------------------------------------------
+    ; Deferred RButton hook bridge (invoked by RButtonWin32Hook)
+    ; ------------------------------------------------------------------------
+
+    HasNonRButtonMappingForSource(sourceKey) {
+        for modKey, _ in this.modsUsed {
+            if (modKey = "" || modKey = "RButton")
+                continue
+            if this.mappingByModSource.Has(modKey "|" sourceKey)
+                return true
+        }
+        return false
+    }
+
+    ; Evaluate all Path C RButton mappings against the current foreground process
+    EvaluateRButtonScope() {
+        hasAny := false
+        eligibleMouseSources := Map()
+        for key, mappings in this.mappingByModSource {
+            if (SubStr(key, 1, 8) != "RButton|")
+                continue
+            for _, m in mappings {
+                if !this.IsMappingActive(m)
+                    continue
+                hasAny := true
+                if IsHookManagedRButtonSource(m.sourceKey)
+                    eligibleMouseSources[m.sourceKey] := true
+                break
+            }
+        }
+        return { hasAny: hasAny, eligibleMouseSources: eligibleMouseSources }
+    }
+
+    OnDeferredRButtonDown() {
+        if (this.sessions.Has("RButton") && this.sessions["RButton"].state != PathCEngine.STATE_IDLE)
+            this.EndSession("RButton")
+
+        session := this.GetSession("RButton")
+        session.Reset()
+        session.state := PathCEngine.STATE_HELD_NO_COMBO
+    }
+
+    OnDeferredRButtonEnd() {
+        this.EndSession("RButton")
+    }
+
+    DispatchRButtonWheel(sourceKey) {
+        key := "RButton|" sourceKey
+        if !this.mappingByModSource.Has(key)
+            return false
+
+        mappings := this.mappingByModSource[key]
+        for _, m in mappings {
+            if !this.IsMappingActive(m)
+                continue
+
+            session := this.GetSession("RButton")
+            session.state := PathCEngine.STATE_GESTURE_ACTIVE
+            session.isGesture := true
+            DispatchSend(KeyToSendFormat(m.targetKey))
+            return true
+        }
+        return false
+    }
+
+    DispatchRButtonOtherDown(sourceKey) {
+        key := "RButton|" sourceKey
+        if !this.mappingByModSource.Has(key)
+            return false
+
+        mappings := this.mappingByModSource[key]
+        for _, m in mappings {
+            if !this.IsMappingActive(m)
+                continue
+
+            session := this.GetSession("RButton")
+            session.state := PathCEngine.STATE_GESTURE_ACTIVE
+            session.isGesture := true
+
+            if (m.holdRepeat) {
+                this.StartMappingRepeat(m, "RButton", sourceKey)
+                session.repeatMappings[m.id] := true
+                if !session.activeSources.Has(sourceKey)
+                    session.activeSources[sourceKey] := []
+                session.activeSources[sourceKey].Push(m.id)
+            } else {
+                DispatchSend(KeyToSendFormat(m.targetKey))
+            }
+            return true
+        }
+        return false
+    }
+
+    DispatchRButtonOtherUp(sourceKey) {
+        if !this.sessions.Has("RButton")
+            return
+        session := this.sessions["RButton"]
+        if !session.activeSources.Has(sourceKey)
+            return
+
+        ids := session.activeSources[sourceKey]
+        for _, mappingId in ids {
+            this.StopMappingRepeat(mappingId)
+            if (session.repeatMappings.Has(mappingId))
+                session.repeatMappings.Delete(mappingId)
+        }
+        session.activeSources.Delete(sourceKey)
+    }
+
+    IsModHeld(modKey) {
+        if (modKey = "")
+            return true
+        if (modKey = "RButton" && this.rButtonHook.IsDeferredActive())
+            return this.rButtonHook.machine.IsPhysicallyHeld()
+        return GetKeyState(modKey, "P")
+    }
+
+    ; ------------------------------------------------------------------------
     ; Internals
     ; ------------------------------------------------------------------------
 
@@ -421,14 +561,16 @@ class PathCEngine {
     }
 
     OnRepeatTick(sendKey, sourceKey, idx, modKey, *) {
-        ; Ensure the modifier is still held
-        if (modKey != "" && !GetKeyState(modKey, "P")) {
+        ; Ensure the modifier is still held (uses deferred hook state for RButton)
+        if (modKey != "" && !this.IsModHeld(modKey)) {
             this.StopMappingRepeat(idx)
             return
         }
         ; Safety check: stop repeating if the source key has been released (non-wheel keys)
         baseKey := RegExReplace(sourceKey, "^[+!#^]+", "")
-        if (baseKey != "" && !RegExMatch(baseKey, "^Wheel") && !GetKeyState(baseKey, "P")) {
+        if (baseKey != "" && !RegExMatch(baseKey, "^Wheel")
+            && !(modKey = "RButton" && this.rButtonHook.IsDeferredActive() && this.rButtonHook.machine.swallowedOtherButtons.Has(baseKey))
+            && !GetKeyState(baseKey, "P")) {
             this.StopMappingRepeat(idx)
             return
         }

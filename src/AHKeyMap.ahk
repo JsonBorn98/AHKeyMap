@@ -10,7 +10,7 @@ Persistent
 
 ;@Ahk2Exe-SetName AHKeyMap
 ;@Ahk2Exe-SetDescription AHKeyMap - Key remapping tool
-;@Ahk2Exe-SetVersion 2.9.14
+;@Ahk2Exe-SetVersion 2.10.0
 ;@Ahk2Exe-SetCopyright Copyright (c) 2026
 ;@Ahk2Exe-SetMainIcon ..\assets\icon.ico
 
@@ -23,7 +23,7 @@ if !IsSet(__AHKM_CONFIG_DIR)
     global __AHKM_CONFIG_DIR := ""
 
 global APP_NAME := "AHKeyMap"
-global APP_VERSION := "2.9.14"
+global APP_VERSION := "2.10.0"
 global SCRIPT_DIR := A_ScriptDir
 global APP_ROOT := (A_IsCompiled ? SCRIPT_DIR : SCRIPT_DIR "\..")
 global CONFIG_DIR := (__AHKM_CONFIG_DIR != "" ? __AHKM_CONFIG_DIR : APP_ROOT "\configs")
@@ -37,7 +37,6 @@ global CurrentLangCode := ""   ; e.g. "en-US" or "zh-CN"
 ; Timer-related constants and default values
 global CAPTURE_START_DELAY := 200       ; key capture start delay (ms)
 global CAPTURE_POLL_INTERVAL := 30      ; key capture polling interval (ms)
-global CONTEXT_MENU_DISMISS_DELAY := 10 ; context menu dismissal delay (ms)
 global DEFAULT_REPEAT_DELAY := 300      ; default long-press delay (ms)
 global DEFAULT_REPEAT_INTERVAL := 50    ; default long-press interval (ms)
 
@@ -103,6 +102,7 @@ global ProcessPickerGui := ""
 #Include "core/ConfigStore.ahk"
 #Include "shared/Utils.ahk"
 #Include "core/Localization.ahk"
+#Include "core/RButtonHook.ahk"
 #Include "core/PathCEngine.ahk"
 #Include "core/HotkeyEngine.ahk"
 #Include "core/KeyCapture.ahk"
