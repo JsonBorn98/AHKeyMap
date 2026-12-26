@@ -23,70 +23,16 @@ function Resolve-ExistingPath {
     return $resolved.Path
 }
 
-function Find-LocalToolchain {
-    $candidates = @()
-
-    if ($env:ProgramFiles) {
-        $candidates += @{
-            Ahk2Exe = Join-Path $env:ProgramFiles "AutoHotkey\Compiler\Ahk2Exe.exe"
-            BaseFile = Join-Path $env:ProgramFiles "AutoHotkey\v2\AutoHotkey64.exe"
-        }
-    }
-
-    if (${env:ProgramFiles(x86)}) {
-        $candidates += @{
-            Ahk2Exe = Join-Path ${env:ProgramFiles(x86)} "AutoHotkey\Compiler\Ahk2Exe.exe"
-            BaseFile = Join-Path ${env:ProgramFiles(x86)} "AutoHotkey\v2\AutoHotkey64.exe"
-        }
-    }
-
-    if ($env:LocalAppData) {
-        $candidates += @{
-            Ahk2Exe = Join-Path $env:LocalAppData "Programs\AutoHotkey\Compiler\Ahk2Exe.exe"
-            BaseFile = Join-Path $env:LocalAppData "Programs\AutoHotkey\v2\AutoHotkey64.exe"
-        }
-    }
-
-    $scoopRoot = Join-Path $env:UserProfile "scoop\apps\autohotkey"
-    if (Test-Path -LiteralPath $scoopRoot) {
-        Get-ChildItem -LiteralPath $scoopRoot -Directory | ForEach-Object {
-            $candidates += @{
-                Ahk2Exe = Join-Path $_.FullName "Compiler\Ahk2Exe.exe"
-                BaseFile = Join-Path $_.FullName "v2\AutoHotkey64.exe"
-            }
-        }
-    }
-
-    foreach ($candidate in $candidates) {
-        if ((Test-Path -LiteralPath $candidate.Ahk2Exe) -and (Test-Path -LiteralPath $candidate.BaseFile)) {
-            return $candidate
-        }
-    }
-
-    $ahk2ExeCommand = Get-Command "Ahk2Exe.exe" -ErrorAction SilentlyContinue
-    if ($ahk2ExeCommand) {
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath $candidate.BaseFile) {
-                return @{
-                    Ahk2Exe = $ahk2ExeCommand.Source
-                    BaseFile = $candidate.BaseFile
-                }
-            }
-        }
-    }
-
-    throw "AutoHotkey toolchain not found. Provide -Ahk2ExePath and -BaseFilePath, or install AutoHotkey v2 locally."
-}
-
 function Resolve-Toolchain {
     param(
         [string]$CompilerPath,
-        [string]$InterpreterPath
+        [string]$InterpreterPath,
+        [string]$RootDir
     )
 
     if ($CompilerPath -and $InterpreterPath) {
         return @{
-            Ahk2Exe = Resolve-ExistingPath -PathValue $CompilerPath -Label "Ahk2Exe"
+            Ahk2Exe  = Resolve-ExistingPath -PathValue $CompilerPath -Label "Ahk2Exe"
             BaseFile = Resolve-ExistingPath -PathValue $InterpreterPath -Label "AutoHotkey base file"
         }
     }
@@ -95,7 +41,19 @@ function Resolve-Toolchain {
         throw "Provide both -Ahk2ExePath and -BaseFilePath, or neither."
     }
 
-    return Find-LocalToolchain
+    if ($env:AHK2EXE_PATH -and $env:AHK_BASE_FILE -and (Test-Path -LiteralPath $env:AHK2EXE_PATH) -and (Test-Path -LiteralPath $env:AHK_BASE_FILE)) {
+        return @{
+            Ahk2Exe  = (Resolve-Path -LiteralPath $env:AHK2EXE_PATH).Path
+            BaseFile = (Resolve-Path -LiteralPath $env:AHK_BASE_FILE).Path
+        }
+    }
+
+    $ensureScript = Join-Path $PSScriptRoot "ensure-toolchain.ps1"
+    $pinned = & $ensureScript -ProjectRoot $RootDir
+    return @{
+        Ahk2Exe  = $pinned.Ahk2Exe
+        BaseFile = $pinned.AutoHotkeyExe
+    }
 }
 
 if (-not $OutputDir) {
@@ -104,7 +62,7 @@ if (-not $OutputDir) {
 
 $getVersionScript = Join-Path $PSScriptRoot "get-app-version.ps1"
 $version = (& $getVersionScript -ProjectRoot $ProjectRoot).Trim()
-$toolchain = Resolve-Toolchain -CompilerPath $Ahk2ExePath -InterpreterPath $BaseFilePath
+$toolchain = Resolve-Toolchain -CompilerPath $Ahk2ExePath -InterpreterPath $BaseFilePath -RootDir $ProjectRoot
 
 $mainScript = Join-Path $ProjectRoot "src\AHKeyMap.ahk"
 $iconFile = Join-Path $ProjectRoot "assets\icon.ico"

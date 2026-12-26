@@ -12,9 +12,7 @@ permissions:
   contents: read
 
 env:
-  AUTOHOTKEY_VERSION: "2.0.21"
-  AHK2EXE_VERSION: "1.1.37.02a0a"
-  TOOLCHAIN_CACHE_KEY: ahk-toolchain-2.0.21-1.1.37.02a0a
+  TOOLCHAIN_CACHE_KEY: ahk-toolchain-${{ hashFiles('scripts/toolchain.json') }}
 
 jobs:
   validate:
@@ -42,25 +40,13 @@ jobs:
           path: .ahk-toolchain
           key: ${{ env.TOOLCHAIN_CACHE_KEY }}
 
-      - name: Download AutoHotkey toolchain
-        if: steps.cache-restore.outputs.cache-hit != 'true'
+      - name: Ensure pinned AutoHotkey toolchain
         env:
           GITHUB_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          .\scripts\download-github-toolchain.ps1 `
-            -AutoHotkeyVersion $env:AUTOHOTKEY_VERSION `
-            -Ahk2ExeVersion $env:AHK2EXE_VERSION `
-            -OutputRoot .ahk-toolchain
-
-      - name: Verify toolchain
-        shell: pwsh
-        run: |
-          $baseFile = Get-ChildItem -Path .ahk-toolchain -Recurse -Filter AutoHotkey64.exe | Select-Object -First 1
-          $ahk2exe = Get-ChildItem -Path .ahk-toolchain -Recurse -Filter Ahk2Exe.exe | Select-Object -First 1
-          if (-not $baseFile) { throw "AutoHotkey64.exe not found in toolchain" }
-          if (-not $ahk2exe) { throw "Ahk2Exe.exe not found in toolchain" }
-          Write-Host "Toolchain OK: $($baseFile.FullName), $($ahk2exe.FullName)"
+          $tc = .\scripts\ensure-toolchain.ps1
+          Write-Host "Toolchain OK ($($tc.Key)): $($tc.AutoHotkeyExe), $($tc.Ahk2Exe)"
 
   test-unit:
     needs: validate

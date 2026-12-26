@@ -65,7 +65,8 @@ function Resolve-SuiteSelection {
 
 function Resolve-AutoHotkeyRuntime {
     param(
-        [string]$RequestedPath
+        [string]$RequestedPath,
+        [string]$RootDir
     )
 
     if ($RequestedPath) {
@@ -76,37 +77,9 @@ function Resolve-AutoHotkeyRuntime {
         return (Resolve-Path -LiteralPath $env:AHK_BASE_FILE).Path
     }
 
-    $candidates = @()
-    if ($env:USERPROFILE) {
-        $candidates += Join-Path $env:USERPROFILE "scoop\apps\autohotkey\current\v2\AutoHotkey64.exe"
-        $candidates += Join-Path $env:USERPROFILE "scoop\apps\autohotkey\current\v2\AutoHotkey32.exe"
-    }
-    if ($env:ProgramFiles) {
-        $candidates += Join-Path $env:ProgramFiles "AutoHotkey\v2\AutoHotkey64.exe"
-        $candidates += Join-Path $env:ProgramFiles "AutoHotkey\AutoHotkey64.exe"
-    }
-    if (${env:ProgramFiles(x86)}) {
-        $candidates += Join-Path ${env:ProgramFiles(x86)} "AutoHotkey\v2\AutoHotkey64.exe"
-        $candidates += Join-Path ${env:ProgramFiles(x86)} "AutoHotkey\AutoHotkey64.exe"
-    }
-    if ($env:LocalAppData) {
-        $candidates += Join-Path $env:LocalAppData "Programs\AutoHotkey\v2\AutoHotkey64.exe"
-        $candidates += Join-Path $env:LocalAppData "Programs\AutoHotkey\AutoHotkey64.exe"
-    }
-
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
-
-    $command = Get-Command AutoHotkey64.exe, AutoHotkey.exe, autohotkey.exe -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($command) {
-        return $command.Source
-    }
-
-    throw "AutoHotkey runtime not found. Provide -AutoHotkeyPath or set AHK_BASE_FILE."
+    $ensureScript = Join-Path $PSScriptRoot "ensure-toolchain.ps1"
+    $pinned = & $ensureScript -ProjectRoot $RootDir
+    return $pinned.AutoHotkeyExe
 }
 
 function Get-TestFilesForSuite {
@@ -207,9 +180,9 @@ function Invoke-TestProcess {
     $startInfo.RedirectStandardError = $true
     $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $startInfo.ArgumentList.Add('/ErrorStdOut=UTF-8')
-    $startInfo.ArgumentList.Add($TestPath)
-    $startInfo.Environment['AHKM_TEST_LOG_FILE'] = $LogPath
+    $escapedTestPath = $TestPath.Replace('"', '\"')
+    $startInfo.Arguments = '/ErrorStdOut=UTF-8 "{0}"' -f $escapedTestPath
+    $startInfo.EnvironmentVariables['AHKM_TEST_LOG_FILE'] = $LogPath
 
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
@@ -265,7 +238,7 @@ if (-not $OutputDir) {
 
 $ProjectRoot = Resolve-ExistingPath -PathValue $ProjectRoot -Label "Project root"
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
-$runtimePath = Resolve-AutoHotkeyRuntime -RequestedPath $AutoHotkeyPath
+$runtimePath = Resolve-AutoHotkeyRuntime -RequestedPath $AutoHotkeyPath -RootDir $ProjectRoot
 $selectedSuites = Resolve-SuiteSelection -SuiteValues $Suite
 
 if (Test-Path -LiteralPath $OutputDir) {
@@ -374,4 +347,7 @@ $failedCount = @($results | Where-Object { $_.status -eq "failed" }).Count
 Write-Host "Results written to $summaryPath"
 Write-Host ("Summary: passed={0}, failed={1}" -f $passedCount, $failedCount)
 
-exit ($hasFailures ? 1 : 0)
+if ($hasFailures) {
+    exit 1
+}
+exit 0
