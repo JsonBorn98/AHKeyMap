@@ -67,10 +67,11 @@ $toolchain = Resolve-Toolchain -CompilerPath $Ahk2ExePath -InterpreterPath $Base
 $mainScript = Join-Path $ProjectRoot "src\AHKeyMap.ahk"
 $iconFile = Join-Path $ProjectRoot "assets\icon.ico"
 $readmeFile = Join-Path $ProjectRoot "README.md"
+$chineseReadmeFile = Join-Path $ProjectRoot "README.zh-CN.md"
 $licenseFile = Join-Path $ProjectRoot "LICENSE"
 $noticeFile = Join-Path $ProjectRoot "THIRD_PARTY_NOTICES.md"
 
-foreach ($requiredFile in @($mainScript, $iconFile, $readmeFile, $licenseFile)) {
+foreach ($requiredFile in @($mainScript, $iconFile, $readmeFile, $chineseReadmeFile, $licenseFile)) {
     if (-not (Test-Path -LiteralPath $requiredFile)) {
         throw "Required file not found: $requiredFile"
     }
@@ -114,6 +115,7 @@ if (-not (Test-Path -LiteralPath $exePath)) {
 New-Item -ItemType Directory -Path $stageDir | Out-Null
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "AHKeyMap.exe")
 Copy-Item -LiteralPath $readmeFile -Destination (Join-Path $stageDir "README.md")
+Copy-Item -LiteralPath $chineseReadmeFile -Destination (Join-Path $stageDir "README.zh-CN.md")
 Copy-Item -LiteralPath $licenseFile -Destination (Join-Path $stageDir "LICENSE")
 if (Test-Path -LiteralPath $noticeFile) {
     Copy-Item -LiteralPath $noticeFile -Destination (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")

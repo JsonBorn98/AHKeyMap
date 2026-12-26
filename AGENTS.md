@@ -25,6 +25,7 @@ src/shared/Schema.ahk      — mapping/config record schema (static namespaces: 
 src/core/Config.ahk        — pure config/state INI I/O and atomic writes
 src/core/ConfigStore.ahk   — config working copy owner: AllConfigs, selection, mutation chokepoint, OnChanged slot
 src/core/Localization.ahk  — `L(key, args*)`, `BuildEnPack()`, `BuildZhPack()`
+src/core/RButtonHook.ahk   — deferred right clicks, gesture decisions, Win32 hooks and mouse replay
 src/core/PathCEngine.ahk   — Path C engine (sessions, routing, repeat timers, own hotkey registration)
 src/core/HotkeyEngine.ahk  — Path A/B registration, conflicts, process checkers
 src/core/KeyCapture.ahk    — key capture via polling + mouse hook
@@ -46,7 +47,7 @@ build.bat skiptests
 pwsh ./scripts/build.ps1
 ```
 - `build.bat` is the human entry point: Safe = `unit,integration`, Full = `all`, Quick = skip tests.
-- `scripts/build.ps1` is the scripted entry; it auto-locates `Ahk2Exe` and the v2 base file.
+- `scripts/build.ps1` uses `scripts/ensure-toolchain.ps1` and `scripts/toolchain.json` by default. Pass `-Ahk2ExePath` and `-BaseFilePath` together to use local tools.
 - Artifacts go to `dist/`.
 - No lint tool is configured. Do not invent lint/build tooling unless asked.
 
@@ -88,12 +89,13 @@ AutoHotkey64.exe /ErrorStdOut=UTF-8 tests\unit\scope_logic.test.ahk
   3. `core/ConfigStore.ahk`
   4. `shared/Utils.ahk`
   5. `core/Localization.ahk`
-  6. `core/PathCEngine.ahk`
-  7. `core/HotkeyEngine.ahk`
-  8. `core/KeyCapture.ahk`
-  9. `ui/GuiMain.ahk`
-  10. `ui/MappingEditor.ahk`
-  11. `ui/GuiEvents.ahk`
+  6. `core/RButtonHook.ahk`
+  7. `core/PathCEngine.ahk`
+  8. `core/HotkeyEngine.ahk`
+  9. `core/KeyCapture.ahk`
+  10. `ui/GuiMain.ahk`
+  11. `ui/MappingEditor.ahk`
+  12. `ui/GuiEvents.ahk`
 - Only `src/AHKeyMap.ahk` initializes globals with `:=`; other modules may declare `global VarName` but must not reinitialize shared state.
 
 ## Code style
@@ -141,7 +143,7 @@ AutoHotkey64.exe /ErrorStdOut=UTF-8 tests\unit\scope_logic.test.ahk
 - The engine uses three paths: Path A (no modifier), Path B (intercept combo), Path C (passthrough combo with session state).
 - Path C lives in `src/core/PathCEngine.ahk`; production code uses the lazy singleton `PathCEngine.Instance`, and only its `Commit()`/`Reset()` methods touch `Hotkey()`.
 - Process scope priority is `include > exclude > global`; an empty include/exclude list effectively behaves as global.
-- Preserve Path C wheel-routing and `RButton` gesture behavior.
+- `RButtonStateMachine` distinguishes clicks, drags and mapped combos. `RButtonWin32Hook` drains queued sends outside the mouse callback. Preserve press identity, event order, and native Ctrl+wheel zoom. See `tests/manual/README.md`.
 - Keep `AllProcessCheckers` references alive for closure lifetime.
 
 ### Config store conventions

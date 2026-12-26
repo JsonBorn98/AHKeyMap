@@ -19,7 +19,8 @@
 - `src/ui/MappingEditor.ahk`：映射编辑弹窗与按键捕获入口
 - `src/core/KeyCapture.ahk`：按键捕获机制（轮询 + 鼠标钩子）
 - `src/core/HotkeyEngine.ahk`：热键注册/卸载、长按连续触发、修饰键逻辑；路径 A/B 直接注册，路径 C 委托给 `src/core/PathCEngine.ahk`；`ReloadAllHotkeys()` 以返回值 `{conflicts, regErrors}` 输出结果（不再写全局变量），冲突检测 `DetectHotkeyConflicts` 是纯函数
-- `src/core/PathCEngine.ahk`：路径 C 透传组合引擎（会话状态机、统一事件路由、自有的 repeat 定时器与滚轮路由，以及路由热键的自注册/自卸载；入口为惰性单例 `PathCEngine.Instance`；`Commit()` 返回注册失败的按键名数组）
+- `src/core/RButtonHook.ahk` 包含右键状态机、低级鼠标钩子、前台窗口事件监听和鼠标输入回放。
+- `src/core/PathCEngine.ahk` 管理路径 C 的修饰键会话、事件路由、连发定时器和热键注册。生产入口为 `PathCEngine.Instance`，`Commit()` 返回注册失败的按键名数组。
 - `src/shared/Schema.ahk`：记录 schema（纯静态命名空间 `Mapping` / `ConfigRecord`）；映射记录的构造/规范化（7 键白名单、整数化、默认值、最小 10ms 钳制）、路径分类规则（`Mapping.ClassifyPath`）、热键串推导（`Mapping.HotkeyStringFor`）与 INI 序列化字段表（`Mapping.ToIniPairs`）都唯一归属于此
 - `src/shared/Utils.ahk`：按键显示转换、进程选择器、自启功能
 
@@ -95,7 +96,7 @@
 - 规则唯一归属于 `Mapping.ClassifyPath`（`src/shared/Schema.ahk`）；注册分发、冲突检测与 Path C 引擎的入口守卫都从它推导：
 - `ModifierKey` 为空 → `RegisterPathA`（普通热键）
 - `ModifierKey` 非空且 `PassthroughMod=0` → `RegisterPathB`（拦截式组合）
-- `ModifierKey` 非空且 `PassthroughMod=1` → `RegisterPathCMapping`（路径 C 映射表，统一由 Path C 引擎处理）
+- `ModifierKey` 非空且 `PassthroughMod=1` → `PathCEngine.Instance.AddMapping()`（路径 C 映射表）
 
 ### 路径 A — `RegisterPathA`（无修饰键）
 - `Hotkey(sourceKey, callback)` 直接注册
@@ -107,31 +108,39 @@
 - 额外注册修饰键恢复热键（同 HotIf 条件下仅注册一次）
 - 适合不需要保留修饰键原始行为的组合键场景
 
-### 路径 C — Path C 引擎（状态机 + 统一路由）
-- 配置层：`ModifierKey` 非空且 `PassthroughMod=1` 的映射在注册阶段不会直接绑定 Hotkey 回调，而是通过 `PathCEngine.Instance.AddMapping()` 记入引擎内部的映射表，按 `modKey "|" sourceKey` 分组。
-- 运行时：在 `ReloadAllHotkeys` 末尾调用 `PathCEngine.Instance.Commit()`，统一为所有出现过的 `modKey`、`sourceKey` 注册一组“事件路由 Hotkey”：
-  - 修饰键：全部使用 `~modKey` / `~modKey Up` 透传物理事件，保证拖拽/浏览器右键手势等外部逻辑可以看到完整的 RButton 按下/移动/松开序列。
-  - 源键：非滚轮键使用 `*sourceKey` / `*sourceKey Up`；滚轮键使用 `*sourceKey`，并通过 `PathCEngine.Instance.ShouldRouteWheel()` 路由谓词仅在存在命中的 Path C 会话时拦截，从而保留浏览器 `Ctrl+Wheel` 等原生语义。
-- 设计目标：优先保留修饰键原始交互，再在这个基础上叠加按键映射；对 `RButton` 而言，浏览器右键手势、网页应用里的右键拖拽画布等能力优先于“绝对不闪菜单”。
-- Path C 引擎内部为每个修饰键维护一个 `PathCSession` 实例（构造函数固化会话结构）：
-  - `state`: 会话状态，取值为 `PathCEngine` 的 `STATE_IDLE` / `STATE_HELD_NO_COMBO` / `STATE_GESTURE_ACTIVE` 常量（对外经 `GetSessionState(modKey)` 只读暴露）
-  - `isGesture`: 当前按下周期是否触发过任意 Path C 组合
-  - `activeSources`: 当前会话下参与 repeat 的源键
-  - `repeatMappings`: 当前会话下正在 repeat 的映射 ID 集合
-- 源键按下时，Path C 引擎按以下规则决策：
-  - 遍历所有 `state != "Idle"` 的修饰键会话，对每个 `modKey "|" sourceKey` 在映射表里查找候选条目。
-  - 通过配置层生成的 `checker` 闭包判断进程作用域是否命中；命中后触发映射，并将会话标记为 `GestureActive` / `isGesture = true`。
-  - 若映射开启 `HoldRepeat`，由引擎自有的 repeat 定时器机制启动定时器（`PathCEngine` 内部的 `StartMappingRepeat`），并将 `mapping.id` 记入会话；路径 A/B 仍使用 `HoldTimers` + `RepeatTimerCallback(sendKey, sourceKey, idx)`。
-  - 若未命中任何 Path C 映射，则回退发送原始 `sourceKey`；对于 `Wheel*`，如果当前根本不存在可命中的 Path C 会话，路由热键不会激活，原生滚轮事件会直接透传。
-- 修饰键松开时：
-  - 对非 RButton：无论是否触发过组合，只执行 Path C 内部清理逻辑（停止 repeat、清空会话），修饰键物理语义由 `~modKey` 透传负责。
-  - 对 RButton：一旦 `isGesture = true`，本次按压被视为“手势右键”，Path C 引擎会在短延迟后发送一次 Escape 尝试关闭可能出现的右键菜单；若 `isGesture = false`，本次按压完全交由系统处理。
+### 路径 C — 会话与路由
+
+`PathCEngine.Instance.AddMapping()` 按 `modKey "|" sourceKey` 分组，按注册顺序保存候选映射和预先格式化的目标按键。`ReloadAllHotkeys()` 在注册末尾调用 `Commit()`，`Reset()` 负责卸载钩子、停止连发、禁用热键并清空会话。
+
+- 普通修饰键使用 `~modKey` 和 `~modKey Up` 透传。非滚轮源键使用 `*sourceKey` 及其 `Up` 事件。`OnSourceDown()` 在活跃会话中匹配作用域，未命中时回送源键。
+- AHK 滚轮热键通过 `ShouldRouteWheel()` 判断是否存在匹配的活跃会话。每个滚轮源键复用同一个谓词，未命中时保留原生滚动和 Ctrl+滚轮缩放。
+- 当 `RButton` 是修饰键时，`Commit()` 在注册其他热键后启用 `RButtonWin32Hook`。仅供右键使用的滚轮、左键、中键和两个侧键由该钩子处理。键盘源键仍走 AHK 路由，命中后调用 `NotifyExternalCombo()`。
+
+每个修饰键对应一个 `PathCSession`。按下时从 `Idle` 进入 `HeldNoCombo`，触发映射后进入 `GestureActive` 并设置 `isGesture`。这里的“手势”指组合键命中，浏览器自行识别的拖动由下方状态机处理。`activeSources` 按源键记录参与连发的映射 ID，`repeatMappings` 记录本次会话的连发集合。`StopSourceRepeats()` 处理源键松开，`EndSession()` 在修饰键松开时停止该会话的全部连发。滚轮没有独立的松开事件。
+
+#### 右键点击、拖动与组合键（2.10.1）
+
+`RButtonStateMachine` 决定每个物理事件是否放行。`RButtonWin32Hook.MouseProc()` 负责解析 `WH_MOUSE_LL` 事件并投递 `WM_APP_WAKE`，由 `DrainActions()` 在钩子返回后发送目标键或回放鼠标输入。
+
+| 状态 | 进入条件与处理 |
+| --- | --- |
+| `Idle` | 普通移动和滚动直接放行。右键按下时要求有匹配配置、前台窗口与指针下的根窗口一致、其他修饰键和鼠标键均松开。录制期间和本程序窗口内放行。 |
+| `Waiting` | 暂扣右键按下并记录起点。阈值内松开时复核目标窗口，以一批 `SendInput` 补发右键按下和松开。 |
+| `Switching` | 匹配的滚动、鼠标键或键盘组合先发生。消耗右键松开，直接执行映射，无需发送 Esc。高精度滚轮按 120 单位一格累积，反向或切换轴时清空余量。 |
+| `Restoring` | 指针先越过按窗口 DPI 计算的系统拖动阈值，或先遇到未映射的滚动或其他鼠标键。按原顺序补发右键按下和后续事件。成功后交还原生拖动，回放期间到达的松开也要配对。 |
+| `Canceled` | 暂扣期间失焦或回放失败时丢弃待执行动作，消耗对应的物理松开。已交还应用的拖动由系统接收松开。 |
+
+`WinEventProc()` 在前台切换时使缓存失效并结束右键会话。`EvaluateRButtonScope()` 在刷新时对每个共享的进程判断函数求值一次，为每个鼠标源键保留首条命中映射。发送前复核前台窗口。`pressId` 区分连续按压，已经松开的滚轮动作仍可完成应发次数，连发只归属于当前按压。`epoch` 在重置时递增，使旧批次失效。
+
+回放使用 `EXTRA_INFO_MARK` 标记自身输入。`ReplayDrag()` 检查实际插入数，部分成功时仅释放已经发出且仍处于按下状态的按键。测试用 `sendMouseHook` 观察回放批次或模拟失败。
 
 ## 进程作用域（HotIf）
 - `include`：前台进程匹配列表时生效
 - `exclude`：前台进程不在排除列表时生效
 - `global`：不设置 HotIf
 - 优先级：`include > exclude > global`
+
+AutoHotkey 会保留传给 `HotIf` 的回调。路径 A/B 通过 `ScopedHotkeyCondition.Acquire()` 按热键和注册顺序复用条件对象。卸载时清空对象中的进程判断函数，重载时绑定当前配置。`UnregisterAllHotkeys()` 在映射 ID 被复用前停止延迟启动和周期连发两类定时器。
 
 ## 按键捕获机制
 - 轮询 `GetKeyState` 捕获键盘按键
@@ -144,7 +153,7 @@
 - 不允许包含 `\ / : * ? " < > | = [ ]`（用于文件名和 INI 键名，特殊字符会导致文件创建失败或数据损坏）。
 
 ## 已知限制（维护者需知）
-- 路径 C 使用 `RButton` 作为修饰键时，只要本次按下期间触发过路径 C 组合，这一次按压将被视为手势操作；引擎会在松开后短延迟发送 Escape 尽量关闭右键菜单，但不保证所有应用中完全无闪烁。未触发组合的普通右键点击仍按原生事件路径处理。
+- 右键拖动从越过阈值时的指针位置开始。依赖原始按下位置、按下时长或拒绝合成输入的应用可能丢失短手势。可通过进程作用域排除这些应用。
 - 组合热键冲突时按注册顺序匹配（优先级同上）。
 - 排除模式是配置级别，无法细化到单条映射。
 
@@ -152,7 +161,8 @@
 - `build.bat` 是给本地 Windows 用户的交互式入口：无参数运行时会先显示 `Safe build` / `Full build` / `Quick build` 三种模式，再调用底层脚本。
 - `Safe build` = `unit,integration -> build`；`Full build` = `all -> build`；`Quick build` = 直接 build。
 - 根目录 `build.bat` 不承担高级参数透传，保持“人用入口”语义；需要高级构建参数时，直接调用 `scripts/build.ps1`。
-- `scripts/build.ps1` 负责实际编译与打包，并自动寻找 Ahk2Exe 与 AutoHotkey v2 base。
+- 默认通过 `scripts/ensure-toolchain.ps1` 读取 `scripts/toolchain.json`，下载并校验工具链压缩包后缓存到 `.ahk-toolchain/`。显式指定编译器和解释器时使用传入的路径。
+- `scripts/build.ps1` 会重新创建输出目录。默认输出为 `dist/AHKeyMap.exe`、含中英文 README 和许可证的 Windows x64 ZIP，以及 `SHA256SUMS.txt`。
 - 编译命令等效于：
   `Ahk2Exe.exe /in "src\AHKeyMap.ahk" /out "dist\AHKeyMap.exe" /icon "assets\icon.ico" /base "...\AutoHotkey64.exe"`
 

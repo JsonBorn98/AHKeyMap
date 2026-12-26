@@ -26,7 +26,7 @@ CLI modes (non-interactive): `build.bat full`, `build.bat skiptests`.
 
 All menu/CLI paths write artifacts to `dist/`.
 
-For advanced or scripted build parameters, call `scripts/build.ps1` directly. It auto-locates `Ahk2Exe` and the v2 base file from Program Files, LocalAppData, or scoop.
+For scripted builds, call `scripts/build.ps1` directly. It uses the verified toolchain pinned in `scripts/toolchain.json` by default. Pass `-Ahk2ExePath` and `-BaseFilePath` together to use local tools.
 
 ### Lint / Tests
 No lint tooling is configured. Do not invent lint/build tooling unless asked.
@@ -63,10 +63,11 @@ Test artifacts land in `test-results/`: `logs/` (one per test file), `summary.js
 
 Single-entry AHK v2 app. Runtime data (`configs/*.ini`, `configs/_state.ini`) is created on first run and gitignored.
 
-`src/AHKeyMap.ahk` initializes all globals and `#Include`s 11 modules in order. **Only `src/AHKeyMap.ahk` owns the `#Include` list** — do not add cross-includes from leaf modules.
+`src/AHKeyMap.ahk` initializes globals and owns the ordered `#Include` list for all 12 modules.
 
 ```
-src/core/Config.ahk → src/core/ConfigStore.ahk → src/shared/Utils.ahk → src/core/Localization.ahk
+src/shared/Schema.ahk → src/core/Config.ahk → src/core/ConfigStore.ahk
+  → src/shared/Utils.ahk → src/core/Localization.ahk → src/core/RButtonHook.ahk
   → src/core/PathCEngine.ahk → src/core/HotkeyEngine.ahk → src/core/KeyCapture.ahk
   → src/ui/GuiMain.ahk → src/ui/MappingEditor.ahk → src/ui/GuiEvents.ahk
 ```
@@ -76,7 +77,8 @@ src/core/Config.ahk → src/core/ConfigStore.ahk → src/shared/Utils.ahk → sr
 - `ConfigStore.ahk` — owns `AllConfigs`, the current selection, and every mutation; each runs one chokepoint (persist → reload hotkeys → notify) via the lazy singleton `ConfigStore.Instance`
 - `Localization.ahk` — in-memory language packs and `L(key, args*)`
 - `Schema.ahk` — mapping/config record schema: construction, normalization, path classification
-- `PathCEngine.ahk` — Path C engine: passthrough-combo sessions, unified routing, repeat timers, own hotkey registration
+- `RButtonHook.ahk` handles the right-button state machine, Win32 mouse and foreground hooks, and ordered replay.
+- `PathCEngine.ahk` owns Path C sessions, routing, repeat timers and hotkey registration.
 - `HotkeyEngine.ahk` — hotkey register/unregister, Path A/B registration, cross-path B/C conflict detection
 - `KeyCapture.ahk` — key capture (polling + mouse hook), 200ms startup delay, auto-cancel on focus loss
 - `GuiMain.ahk` — window construction, tray menu, modal helpers, render-from-state layer
@@ -87,7 +89,7 @@ src/core/Config.ahk → src/core/ConfigStore.ahk → src/shared/Utils.ahk → sr
 **Hotkey engine paths** (`HotkeyEngine.ahk`):
 - **Path A** (`RegisterPathA`): no modifier → direct `Hotkey(source, callback)`
 - **Path B** (`RegisterPathB`): modifier + `PassthroughMod=0` → `modKey & sourceKey` (intercepts modifier)
-- **Path C** (`RegisterPathCMapping` + Path C engine): modifier + `PassthroughMod=1` → unified routing with `~modKey` passthrough and per-mod session state
+- **Path C** uses `PathCEngine.Instance.AddMapping()` for modifiers with `PassthroughMod=1`. Ordinary modifiers use `~modKey`. `RButton` defers the press to distinguish clicks, drags and mapped combos.
 
 **Process scope priority:** `include > exclude > global`
 

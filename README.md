@@ -32,7 +32,7 @@ Typical scenarios include:
 - Three hotkey paths for modifier behavior:
   - Path A: simple remap without a modifier key.
   - Path B: intercepting combos (modifier blocks its original behavior).
-  - Path C: passthrough combos (modifier keeps its native behavior, good for gestures).
+  - Path C: passthrough combos. Right-button mappings distinguish clicks, drags, and shortcuts before sending input.
 - Long-press repeat with configurable delay and interval.
 - Conflict detection across configs with a clickable status bar summary.
 - Bilingual UI (English + Simplified Chinese), with language preference stored in `_state.ini`.
@@ -47,7 +47,7 @@ Typical scenarios include:
 
 ### Option 2: Prebuilt EXE
 
-Download `AHKeyMap.exe` from the GitHub Releases page and run it directly.
+Download the Windows x64 ZIP from [GitHub Releases](https://github.com/JsonBorn98/AHKeyMap/releases), extract it to a writable folder, and run `AHKeyMap.exe`. To try an update with your existing mappings, exit the old instance from the tray and copy its `configs/` folder next to the new EXE before starting it.
 
 ### Build your own EXE
 
@@ -63,9 +63,9 @@ When launched without arguments, `build.bat` shows a small interactive menu:
 - `Full build`: run `all`, then build
 - `Quick build`: skip tests and build immediately
 
-All three modes write the packaged output to `dist/`.
+All three modes recreate `dist/` with the EXE, a Windows x64 ZIP, and `SHA256SUMS.txt`. Extract the ZIP outside `dist/` to keep your runtime settings across builds.
 
-For advanced or scripted usage, call `scripts/build.ps1` directly. The PowerShell script locates Ahk2Exe and the AutoHotkey v2 base and produces `dist/AHKeyMap.exe`.
+By default, the first build or test run downloads the versions pinned in `scripts/toolchain.json`, checks the archive SHA-256 hashes, and caches the tools in `.ahk-toolchain/`. To use local tools, pass both `-Ahk2ExePath` and `-BaseFilePath` to `scripts/build.ps1`. Tests accept `-AutoHotkeyPath`.
 
 ## Automated Tests
 
@@ -85,8 +85,8 @@ pwsh ./scripts/test.ps1 -Suite unit,integration
 
 Current suites:
 
-- `unit`: pure helper / formatting / scope logic
-- `integration`: config I/O, conflict detection, hotkey-engine state
+- `unit`: formatting, process scopes, and the right-button state machine
+- `integration`: config I/O, conflict detection, hotkey routing, hook setup and teardown, replay order, and repeat timers
 - `gui`: in-process GUI smoke test for the main config workflow
 
 Each `*.test.ahk` file runs in its own AutoHotkey process. Test runs use an isolated temporary config directory and do not modify your real `configs/` folder.
@@ -108,14 +108,18 @@ Real desktop input scenarios such as browser gestures, true global hotkeys, and 
    - Click “Add mapping”.
    - Capture a modifier (optional), source key, and target key.
    - Optionally enable repeat and adjust delay/interval.
-4. Save the mapping and make sure the config is checked as “Enable”.
+4. Save the mapping and make sure “On” is checked for the config.
 5. Switch to your target application and test the new hotkey.
 
-For a concrete example, the following mapping in INI form (under `configs/`) makes the right mouse button + wheel up switch browser tabs backward:
+### Switch browser tabs with the right button and wheel
+
+Create two mappings with `RButton` as the modifier. Check **Keep modifier's original behavior (gestures/drag, etc.)** and leave **Repeated while held** off for both. Wheel up sends Ctrl+Shift+Tab for the previous tab. Wheel down sends Ctrl+Tab for the next tab.
+
+Alternatively, exit AHKeyMap, save the following as `configs/Browser tabs.ini`, and restart the app.
 
 ```ini
 [Meta]
-Name=Browser tab switch
+Name=Browser tabs
 ProcessMode=include
 Process=msedge.exe|chrome.exe|firefox.exe
 ExcludeProcess=
@@ -128,7 +132,33 @@ HoldRepeat=0
 RepeatDelay=300
 RepeatInterval=50
 PassthroughMod=1
+
+[Mapping2]
+ModifierKey=RButton
+SourceKey=WheelDown
+TargetKey=^Tab
+HoldRepeat=0
+RepeatDelay=300
+RepeatInterval=50
+PassthroughMod=1
 ```
+
+### Check right-clicks and gestures in 2.10.1
+
+Open several tabs and point at the active browser window. Start each right-button test with the other mouse buttons and keyboard modifiers released. The first action determines what happens during that press.
+
+| Try | Expected result |
+| --- | --- |
+| Click and release with minimal movement | The browser receives one right-click on release. |
+| Roll the wheel before dragging, then release | Tabs switch once per full notch. The shortcut consumes the right-click, so AHKeyMap sends no menu-dismissal key. |
+| Drag past the Windows drag threshold before scrolling | AHKeyMap replays right-button down at the current pointer position. The browser or canvas handles the rest of the drag. |
+| Hold Ctrl and scroll with the right button released | Browser zoom works normally. |
+
+High-resolution wheels accumulate 120 units per notch. A smaller initial delta selects the shortcut path even if you release before a full notch. Changing direction or axis clears the remainder.
+
+If one notch keeps switching tabs, check **Repeated while held**. With repeat enabled, a wheel mapping repeats after the configured delay until you release the right button or switch windows.
+
+Gesture tools that need the exact starting position may miss the first few pixels. If an app requires the original press, exclude it from the right-button config or restrict the config to the browsers you use.
 
 ## Config Files Overview
 

@@ -16,6 +16,12 @@ AHKeyMap 是一个基于 AutoHotkey v2 的鼠标/键盘按键映射工具，支�
 
 ## 快速开始
 
+### 运行测试包或发行版
+
+将 Windows x64 ZIP 解压到可写目录，运行 `AHKeyMap.exe`。正式版本可从 [GitHub Releases](https://github.com/JsonBorn98/AHKeyMap/releases) 下载。
+
+要沿用已有映射，先从托盘退出旧版，再把旧版的整个 `configs/` 文件夹复制到新 EXE 旁边，最后启动新版。这样也会带上启用状态和界面语言。
+
 ### 运行（脚本模式）
 
 1. 安装 AutoHotkey v2
@@ -29,9 +35,9 @@ AHKeyMap 是一个基于 AutoHotkey v2 的鼠标/键盘按键映射工具，支�
 - `Full build`：先跑 `all`，再编译
 - `Quick build`：跳过测试，直接编译
 
-这三种模式都会把产物写到统一的 `dist/` 目录。
+三种模式都会重新创建 `dist/`，生成 EXE、Windows x64 压缩包和 `SHA256SUMS.txt`。把压缩包解压到 `dist/` 以外的目录使用，后续重新编译时就能保留运行配置。
 
-如果你需要高级参数或脚本化调用，再直接使用 `scripts/build.ps1`。底层 PowerShell 脚本会自动寻找 Ahk2Exe 和 v2 基础文件，并生成 `dist/AHKeyMap.exe`。
+默认首次编译或测试时，脚本会下载 `scripts/toolchain.json` 指定版本的 AutoHotkey 和 Ahk2Exe，校验压缩包的 SHA-256 后缓存到 `.ahk-toolchain/`。使用本地工具时，给 `scripts/build.ps1` 同时传入 `-Ahk2ExePath` 和 `-BaseFilePath`。测试脚本可通过 `-AutoHotkeyPath` 指定解释器。
 
 ## 自动化测试
 
@@ -51,9 +57,9 @@ pwsh ./scripts/test.ps1 -Suite unit,integration
 
 当前测试分层：
 
-- `unit`：纯函数、格式转换、作用域逻辑
-- `integration`：配置读写、冲突检测、热键引擎状态
-- `gui`：主界面配置流程的冒烟测试
+- `unit` 覆盖格式转换、进程作用域和右键状态机。
+- `integration` 覆盖配置读写、冲突检测、热键路由、钩子安装与卸载、回放顺序和连发定时器。
+- `gui` 覆盖主界面配置流程的冒烟测试。
 
 每个 `*.test.ahk` 都会在独立的 AutoHotkey 进程里执行。测试运行时会使用隔离的临时配置目录，不会改写你真实的 `configs/`。
 测试产物会输出到 `test-results/`：
@@ -75,11 +81,15 @@ pwsh ./scripts/test.ps1 -Suite unit,integration
 
 源码仓库模式下，配置文件位于仓库根目录的 `configs/`；打包后的 EXE 模式下，配置文件位于 `AHKeyMap.exe` 同级的 `configs/`。每个配置一个 `.ini`。
 
-最小示例：
+### 按住右键滚动切换浏览器标签页
+
+在界面中添加两条映射，修饰键均设为 `RButton`，勾选“保留修饰键原始功能”，关闭“长按连续触发”。将 `WheelUp` 映射到 Ctrl+Shift+Tab，切换到上一个标签页。将 `WheelDown` 映射到 Ctrl+Tab，切换到下一个标签页。
+
+也可以先退出 AHKeyMap，将以下内容保存为 `configs/Browser tabs.ini`，再启动程序。
 
 ```ini
 [Meta]
-Name=浏览器标签切换
+Name=Browser tabs
 ProcessMode=include
 Process=msedge.exe|chrome.exe|firefox.exe
 ExcludeProcess=
@@ -88,6 +98,15 @@ ExcludeProcess=
 ModifierKey=RButton
 SourceKey=WheelUp
 TargetKey=^+Tab
+HoldRepeat=0
+RepeatDelay=300
+RepeatInterval=50
+PassthroughMod=1
+
+[Mapping2]
+ModifierKey=RButton
+SourceKey=WheelDown
+TargetKey=^Tab
 HoldRepeat=0
 RepeatDelay=300
 RepeatInterval=50
@@ -104,19 +123,27 @@ PassthroughMod=1
 
 - 路径 A：不设置修饰键，直接把 `SourceKey` 映射到 `TargetKey`。
 - 路径 B：设置修饰键，且 `PassthroughMod=0`。这会把修饰键当成纯热键修饰键使用，原始行为会被拦截。
-- 路径 C：设置修饰键，且 `PassthroughMod=1`。这会保留修饰键本身的物理行为，适合浏览器右键手势、网页应用右键拖拽画布等依赖修饰键原始交互的场景。
+- 路径 C 使用 `PassthroughMod=1`。一般修饰键直接透传，右键则根据按下后的第一个动作区分点击、拖动和组合键。
 
-补充说明：
+### 在 2.10.1 中验证右键与手势
 
-- 如果你用鼠标键当修饰键，并且希望保留它原本的拖拽/手势能力，优先选择路径 C。
-- 路径 C 对 `RButton` 的菜单抑制是“尽量而非保证”：触发过组合后，程序会在松开时尝试用 `Escape` 快速关闭菜单，但少数应用里仍可能有轻微闪烁。
+启用上面的配置，打开多个标签页，将鼠标移到当前激活的浏览器窗口内。按右键前，先松开其他修饰键和鼠标按键。
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 单击右键，允许轻微抖动 | 松开时补发一次完整右击，页面菜单正常打开。 |
+| 按住右键先滚动，再松开 | 每滚动一整格切换一次标签页。组合键消耗本次右击，松开时无需补发 Esc。 |
+| 按住右键先移动，越过 Windows 拖动阈值 | 程序在当前指针位置补发右键按下，后续拖动交给浏览器手势或网页画布处理。 |
+| 松开右键后按住 Ctrl 滚动 | 浏览器正常缩放。 |
+
+高精度滚轮按每 120 单位累计一格。首笔匹配的滚动就会进入组合模式，即使松开时还没凑满一格，也会消耗这次右击。反向滚动或切换横纵轴时会清空余量。
 
 ## 常见问题
 
 ### 1. 热键没触发，应该先检查什么？
 
 - 是否在脚本模式下运行了 AutoHotkey v2，或启动了最新版本的 `AHKeyMap.exe`。
-- 当前配置是否在下拉框中选中，并勾选了“启用”。
+- 对应配置是否勾选了“启用”。多个配置可以同时生效，下拉框决定当前编辑哪一份。
 - 作用域是否匹配：
   - `ProcessMode=include` 时，前台进程名需要在 `Process` 列表里。
   - `ProcessMode=exclude` 时，前台进程名不能在 `ExcludeProcess` 里。
@@ -156,13 +183,11 @@ PassthroughMod=1
 
 如果你只是想「先用再说」，出现冲突时优先排查 include 配置是否写得过宽（例如 include 写成了太多进程或和其它配置作用域完全重叠）。
 
-### 5. 路径 C（透传组合）有什么使用上的坑？
+### 5. 为什么短距离右键手势偶尔识别不到？
 
-- 路径 C 会尽可能保留修饰键（如 `RButton`）本身的行为，只在“修饰键 + 源键”组合出现时执行映射。
-- 为了兼顾浏览器等应用的右键菜单，`RButton` 的菜单抑制是“尽量而非绝对”：触发过 Path C 组合后，会尝试在松开时发送 `Escape` 来关闭弹出的菜单，但个别软件仍可能看到轻微闪烁或短暂菜单。
-- 长按类 Path C 映射（`HoldRepeat=1`）在松键、修饰键松开或焦点切换时会停止定时器；如果你遇到异常持续触发，可以先简化映射（去掉长按），确认问题是否只出现在特定软件上。
+程序在越过系统拖动阈值后才补发右键按下，手势工具可能少收到起点附近的几像素。可以先试一条稍长的手势。如果应用依赖精确的按下位置，可将它从右键配置中排除，或把配置限定在需要切换标签页的浏览器里。
 
-如果你对 Path C 的行为有比较特殊的预期，建议先在单一应用里集中测试几组组合键，再逐步扩展到更多进程。
+如果滚动一次后仍在连续切换，请检查映射中的“长按连续触发”。滚轮没有独立的松开事件，开启此选项后，保持右键按下会在设定延迟后继续触发。松开右键或切换前台窗口会停止这次连发。
 
 ### 6. 怎么备份或迁移配置到另一台机器？
 
