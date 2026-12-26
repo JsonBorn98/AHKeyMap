@@ -2,7 +2,8 @@ param(
     [string]$AutoHotkeyVersion = "",
     [string]$Ahk2ExeVersion = "",
     [string]$ManifestPath = "",
-    [string]$OutputRoot = ""
+    [string]$OutputRoot = "",
+    [switch]$SkipExport
 )
 
 Set-StrictMode -Version Latest
@@ -301,5 +302,7 @@ if (-not $ahk2ExeExe) {
     throw "Ahk2Exe.exe not found after download"
 }
 
-Write-OutputVariable -Name "AHK2EXE_PATH" -Value $ahk2ExeExe.FullName
-Write-OutputVariable -Name "AHK_BASE_FILE" -Value $baseFile.FullName
+if (-not $SkipExport) {
+    Write-OutputVariable -Name "AHK2EXE_PATH" -Value $ahk2ExeExe.FullName
+    Write-OutputVariable -Name "AHK_BASE_FILE" -Value $baseFile.FullName
+}

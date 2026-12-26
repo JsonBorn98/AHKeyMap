@@ -46,7 +46,8 @@ function Get-CachedToolchain {
 
     try {
         $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($marker.autoHotkeyVersion -ne $ahkVersion -or $marker.ahk2ExeVersion -ne $ahk2ExeVersion) {
+        if ($marker.autoHotkeyVersion -ne $ahkVersion -or $marker.ahk2ExeVersion -ne $ahk2ExeVersion -or
+            $marker.autoHotkeySha256 -ne $manifest.autoHotkey.sha256 -or $marker.ahk2ExeSha256 -ne $manifest.ahk2Exe.sha256) {
             return $null
         }
     } catch {
@@ -85,7 +86,7 @@ $downloadScript = Join-Path $PSScriptRoot "download-github-toolchain.ps1"
 
 try {
     Write-Host "Bootstrapping pinned AutoHotkey toolchain ($toolchainKey) into $toolchainDir ..."
-    $null = & $downloadScript -ManifestPath $ManifestPath -OutputRoot $stagingDir
+    $null = & $downloadScript -ManifestPath $ManifestPath -OutputRoot $stagingDir -SkipExport
 
     $baseFile = Get-ChildItem -LiteralPath $stagingDir -Recurse -Filter "AutoHotkey64.exe" -File | Select-Object -First 1
     $ahk2Exe = Get-ChildItem -LiteralPath $stagingDir -Recurse -Filter "Ahk2Exe.exe" -File | Select-Object -First 1
