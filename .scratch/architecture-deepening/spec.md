@@ -1,6 +1,6 @@
 # Architecture deepening — spec
 
-Source: `/improve-codebase-architecture` run of 2026-09-02. Subagent friction report: `C:\Users\lijso\Desktop\VibeCode\uv_temp\ahkey_report.md` (persistent copy). Visual report (disposable): `%TEMP%\architecture-review-20260902-001506.html`.
+Based on the architecture review of 2026-09-02.
 
 Six deepening candidates were ranked and **all six were grilled to a shared understanding**. Ticket 04 absorbs the deferred items noted in 01/02: `HotkeyRegErrors`/`HotkeyConflicts` output-by-global and the `Refresh*`/`UpdateStatusText` placement.
 
