@@ -22,6 +22,21 @@ AHKeyMap 是一个基于 AutoHotkey v2 的鼠标/键盘按键映射工具，支�
 
 要沿用已有映射，先从托盘退出旧版，再把旧版的整个 `configs/` 文件夹复制到新 EXE 旁边，最后启动新版。这样也会带上启用状态和界面语言。
 
+### 验证 GitHub 发布包
+
+从 v2.10.2 起，GitHub 发布工作流为 EXE、ZIP 和 `SHA256SUMS.txt` 生成构建来源证明。安装 [GitHub CLI](https://cli.github.com/) 后，在下载目录中将 `$tag` 设为要验证的版本，再按下载的文件选择对应命令。
+
+```powershell
+$tag = "v2.10.2"
+$repo = "JsonBorn98/AHKeyMap"
+$workflow = "$repo/.github/workflows/release.yml"
+gh attestation verify AHKeyMap.exe --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+gh attestation verify "AHKeyMap-$tag-windows-x64.zip" --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+gh attestation verify SHA256SUMS.txt --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+```
+
+要检查文件完整性，可以把 `Get-FileHash .\AHKeyMap.exe -Algorithm SHA256` 的结果与已验证的 `SHA256SUMS.txt` 中对应行进行比较。GitHub 来源证明用于确认构建仓库、工作流和版本标签。Windows 显示“已验证的发布者”还需要单独的 Authenticode 证书。
+
 ### 运行（脚本模式）
 
 1. 安装 AutoHotkey v2
@@ -125,7 +140,7 @@ PassthroughMod=1
 - 路径 B：设置修饰键，且 `PassthroughMod=0`。这会把修饰键当成纯热键修饰键使用，原始行为会被拦截。
 - 路径 C 使用 `PassthroughMod=1`。一般修饰键直接透传，右键则根据按下后的第一个动作区分点击、拖动和组合键。
 
-### 在 2.10.1 中验证右键与手势
+### 验证右键与手势
 
 启用上面的配置，打开多个标签页，将鼠标移到当前激活的浏览器窗口内。按右键前，先松开其他修饰键和鼠标按键。
 

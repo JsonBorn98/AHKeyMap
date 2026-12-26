@@ -49,6 +49,21 @@ Typical scenarios include:
 
 Download the Windows x64 ZIP from [GitHub Releases](https://github.com/JsonBorn98/AHKeyMap/releases), extract it to a writable folder, and run `AHKeyMap.exe`. To try an update with your existing mappings, exit the old instance from the tray and copy its `configs/` folder next to the new EXE before starting it.
 
+### Verify a GitHub release
+
+Starting with v2.10.2, the release workflow generates a GitHub build provenance attestation for the EXE, ZIP, and `SHA256SUMS.txt`. Run the commands for the files you downloaded with [GitHub CLI](https://cli.github.com/). Set `$tag` to the release you want to verify.
+
+```powershell
+$tag = "v2.10.2"
+$repo = "JsonBorn98/AHKeyMap"
+$workflow = "$repo/.github/workflows/release.yml"
+gh attestation verify AHKeyMap.exe --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+gh attestation verify "AHKeyMap-$tag-windows-x64.zip" --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+gh attestation verify SHA256SUMS.txt --repo $repo --signer-workflow $workflow --source-ref "refs/tags/$tag"
+```
+
+For a local integrity check, compare `Get-FileHash .\AHKeyMap.exe -Algorithm SHA256` with the matching line in the verified `SHA256SUMS.txt`. GitHub verifies the build's origin. Windows uses a separate Authenticode certificate to display a verified publisher.
+
 ### Build your own EXE
 
 If you want to build the executable yourself:
@@ -143,7 +158,7 @@ RepeatInterval=50
 PassthroughMod=1
 ```
 
-### Check right-clicks and gestures in 2.10.1
+### Check right-clicks and gestures
 
 Open several tabs and point at the active browser window. Start each right-button test with the other mouse buttons and keyboard modifiers released. The first action determines what happens during that press.
 
