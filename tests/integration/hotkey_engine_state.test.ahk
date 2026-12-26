@@ -11,6 +11,8 @@ CurrentLangCode := "en-US"
 
 RegisterTest("DetectHotkeyConflicts reports scope overlap and Path B/C modifier conflicts", Test_DetectHotkeyConflicts_ReportsScopeAndModifierIssues)
 RegisterTest("ReloadAllHotkeys registers Path A/B hotkeys and delegates Path C to the engine", Test_ReloadAllHotkeys_DelegatesPathCToEngineAndCleansUp)
+RegisterTest("Reload reuses scoped variants in priority order and replaces their predicates", Test_ReloadReusesScopedConditions)
+RegisterTest("A foreground refresh resolves scoped right-button mappings once per configuration", Test_DeferredScopeRefresh)
 RegisterTest("Path C wheel routing stays disabled without an active modifier session", Test_PathCEngine_ShouldRouteWheel_FalseWithoutSession)
 RegisterTest("Path C wheel routing stays disabled when the active session does not match scope", Test_PathCEngine_ShouldRouteWheel_FalseWhenScopeDoesNotMatch)
 RegisterTest("Path C wheel routing enables when an active session and scope-matching mapping exist", Test_PathCEngine_ShouldRouteWheel_TrueWhenSessionAndScopeMatch)
@@ -107,6 +109,69 @@ Test_ReloadAllHotkeys_DelegatesPathCToEngineAndCleansUp() {
     AssertEq("Idle", engine.GetSessionState("RButton"))
     AssertFalse(engine.ShouldRouteWheel("WheelUp"))
     DisableSendCapture()
+}
+
+Test_ReloadReusesScopedConditions() {
+    shared := MakeMapping("", "F20", "^v")
+    combo := MakeMapping("F21", "F22", "^x")
+    wheel := MakeMapping("F23", "WheelDown", "^Tab", 0, 300, 50, 1)
+    excluded := BuildConfigRecord("Excluded", "exclude", "", "other.exe", true, [shared])
+    included := BuildConfigRecord("Included", "include", "first.exe", "", true, [shared, combo, wheel])
+    AllConfigs.Push(excluded, included)
+    SetForegroundProcess("first.exe")
+    AssertEq(0, ReloadAllHotkeys().regErrors.Length)
+    original := ActiveHotkeys.Clone()
+    route := PathCEngine.Instance.wheelPredicates["WheelDown"]
+    AssertEq(4, original.Length)
+    AssertEq("Included", original[1].configName)
+    AssertTrue(original[1].checker.Call())
+
+    included["processList"] := ["next.exe"]
+    AssertEq(0, ReloadAllHotkeys().regErrors.Length)
+    for index, info in ActiveHotkeys {
+        AssertTrue(info.checker = original[index].checker)
+        AssertEq(info.configName = "Excluded", info.checker.Call())
+    }
+    AssertTrue(route = PathCEngine.Instance.wheelPredicates["WheelDown"])
+    included["enabled"] := false
+    AssertEq(0, ReloadAllHotkeys().regErrors.Length)
+    AssertEq(1, ActiveHotkeys.Length)
+    AssertTrue(ActiveHotkeys[1].checker = original[1].checker)
+    AssertTrue(ActiveHotkeys[1].checker.Call())
+    AssertFalse(original[4].checker.Call())
+    UnregisterAllHotkeys()
+    AssertFalse(original[1].checker.Call())
+}
+
+Test_DeferredScopeRefresh() {
+    global ForegroundProcessHook
+    engine := PathCEngine.Instance
+    calls := 0
+    ForegroundProcessHook := (*) => (calls++, "first.exe")
+    checker := MakeProcessChecker(BuildConfigRecord("Scoped", "include", "first.exe"))
+    engine.AddMapping(MakeMapping("RButton", "WheelUp", "^x", 0, 300, 50, 1), "Scoped|1", "Scoped", checker)
+    engine.AddMapping(MakeMapping("RButton", "WheelDown", "^y", 0, 300, 50, 1), "Scoped|2", "Scoped", checker)
+    engine.AddMapping(MakeMapping("RButton", "WheelUp", "^z", 0, 300, 50, 1), "Global|1", "Global", "")
+    hook := engine.rButtonHook
+    hook.Activate(false)
+    EnableSendCapture()
+    hook.machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    hook.machine.OnMouseEvent("Wheel", 0, 0, 240)
+    hook.machine.OnMouseEvent("Wheel", 0, 0, -120)
+    hook.DrainActions()
+    AssertEq(["^x", "^x", "^y"], CapturedSendKeys)
+    AssertEq(1, calls)
+
+    SetForegroundProcess("other.exe")
+    hook.RefreshForegroundScopeOnly()
+    AssertTrue(hook.machine.OnMouseEvent("RightUp"))
+    AssertFalse(hook.machine.IsSourceEligible("WheelDown"))
+    hook.machine.OnMouseEvent("RightDown")
+    engine.OnDeferredRButtonDown()
+    hook.machine.OnMouseEvent("Wheel", 0, 0, 120)
+    hook.DrainActions()
+    AssertEq("^z", CapturedSendKeys[4])
 }
 
 Test_PathCEngine_ShouldRouteWheel_FalseWithoutSession() {

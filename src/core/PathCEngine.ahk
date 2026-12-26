@@ -44,8 +44,8 @@ class PathCSession {
     Reset() {
         this.state := PathCEngine.STATE_IDLE
         this.isGesture := false
-        this.activeSources := Map()
-        this.repeatMappings := Map()
+        this.activeSources.Clear()
+        this.repeatMappings.Clear()
     }
 }
 
@@ -85,6 +85,8 @@ class PathCEngine {
         this.sessions := Map()
         ; Registration records ({checker, key, keyUp}) owned by this engine
         this.registrations := []
+        ; HotIf retains callbacks permanently. Keep one predicate per wheel key.
+        this.wheelPredicates := Map()
         ; mapping.id -> {fn, startFn, interval, active} repeat timers
         this.repeatTimers := Map()
         ; Deferred WH_MOUSE_LL state machine/adapter for Path C RButton combos
@@ -113,7 +115,7 @@ class PathCEngine {
         entry := {
             modKey: modKey,
             sourceKey: sourceKey,
-            targetKey: m["TargetKey"],
+            sendKey: KeyToSendFormat(m["TargetKey"]),
             holdRepeat: m["HoldRepeat"],
             repeatDelay: m["RepeatDelay"],
             repeatInterval: m["RepeatInterval"],
@@ -173,7 +175,9 @@ class PathCEngine {
             if (IsWheelSourceKey(sourceKey)) {
                 ; Wheel sources only route while a Path C session could match,
                 ; so native semantics like browser Ctrl+Wheel stay intact
-                wheelRoutePredicate := ObjBindMethod(this, "ShouldRouteWheel", sourceKey)
+                if !this.wheelPredicates.Has(sourceKey)
+                    this.wheelPredicates[sourceKey] := ObjBindMethod(this, "ShouldRouteWheel", sourceKey)
+                wheelRoutePredicate := this.wheelPredicates[sourceKey]
                 try {
                     HotIf(wheelRoutePredicate)
                     Hotkey(sourceHotkey, ObjBindMethod(this, "OnSourceDown", sourceKey), "On")
@@ -221,18 +225,10 @@ class PathCEngine {
         this.rButtonHook.Deactivate()
 
         ; Stop all repeat timers owned by this engine
-        timerIds := []
-        for mappingId, _ in this.repeatTimers
-            timerIds.Push(mappingId)
-        for _, mappingId in timerIds
+        for mappingId in this.repeatTimers.Clone()
             this.StopMappingRepeat(mappingId)
 
-        ; End all modifier sessions
-        modKeys := []
-        for modKey, _ in this.sessions
-            modKeys.Push(modKey)
-        for _, modKey in modKeys
-            this.EndSession(modKey)
+        this.sessions.Clear()
 
         ; Disable each hotkey from the engine's own records, ignoring cleanup errors
         for _, info in this.registrations {
@@ -254,9 +250,9 @@ class PathCEngine {
 
         ; Clear registration and mapping state in place
         this.registrations.Length := 0
-        ClearEngineMap(this.mappingByModSource)
-        ClearEngineMap(this.modsUsed)
-        ClearEngineMap(this.sourceKeysUsed)
+        this.mappingByModSource.Clear()
+        this.modsUsed.Clear()
+        this.sourceKeysUsed.Clear()
     }
 
     ; ------------------------------------------------------------------------
@@ -270,7 +266,6 @@ class PathCEngine {
             this.EndSession(modKey)
 
         session := this.GetSession(modKey)
-        session.Reset()
         session.state := PathCEngine.STATE_HELD_NO_COMBO
     }
 
@@ -327,7 +322,7 @@ class PathCEngine {
         session.state := PathCEngine.STATE_GESTURE_ACTIVE
         session.isGesture := true
         if (!m.holdRepeat) {
-            DispatchSend(KeyToSendFormat(m.targetKey))
+            DispatchSend(m.sendKey)
             return
         }
 
@@ -401,19 +396,23 @@ class PathCEngine {
         return false
     }
 
-    ; Evaluate all Path C RButton mappings against the current foreground process
+    ; Resolve the first eligible mapping in registration order for each source.
+    ; Each config shares one checker. Reuse its result within this refresh only.
     EvaluateRButtonScope() {
         hasAny := false
         eligibleMouseSources := Map()
+        matches := Map()
         for key, mappings in this.mappingByModSource {
             if (SubStr(key, 1, 8) != "RButton|")
                 continue
             for _, m in mappings {
-                if !this.IsMappingActive(m)
+                if !matches.Has(m.checker)
+                    matches[m.checker] := this.IsMappingActive(m)
+                if !matches[m.checker]
                     continue
                 hasAny := true
                 if IsHookManagedRButtonSource(m.sourceKey)
-                    eligibleMouseSources[m.sourceKey] := true
+                    eligibleMouseSources[m.sourceKey] := m
                 break
             }
         }
@@ -429,24 +428,18 @@ class PathCEngine {
     }
 
     DispatchRButtonSource(sourceKey, pressId) {
-        key := "RButton|" sourceKey
-        if !this.mappingByModSource.Has(key)
+        ; The adapter verifies the foreground window before each dispatch.
+        machine := this.rButtonHook.machine
+        if !machine.IsSourceEligible(sourceKey)
             return false
-
-        for _, m in this.mappingByModSource[key] {
-            if !this.IsMappingActive(m)
-                continue
-
-            ; A completed press still owes one send per notch, but it can no
-            ; longer own a repeat timer or mutate the next press's session.
-            machine := this.rButtonHook.machine
-            if (pressId = machine.pressId && machine.state = RButtonStateMachine.STATE_SWITCHING)
-                this.TriggerMapping(this.GetSession("RButton"), m)
-            else
-                DispatchSend(KeyToSendFormat(m.targetKey))
-            return true
-        }
-        return false
+        m := machine.eligibleSources[sourceKey]
+        ; A completed press still owes one send per notch, but it can no
+        ; longer own a repeat timer or mutate the next press's session.
+        if (pressId = machine.pressId && machine.state = RButtonStateMachine.STATE_SWITCHING)
+            this.TriggerMapping(this.GetSession("RButton"), m)
+        else
+            DispatchSend(m.sendKey)
+        return true
     }
 
     DispatchRButtonOtherUp(sourceKey) {
@@ -502,7 +495,7 @@ class PathCEngine {
     ; Start Path C long-press repeat for a mapping
     StartMappingRepeat(mapping, modKey, sourceKey) {
         idx := mapping.id
-        sendKey := KeyToSendFormat(mapping.targetKey)
+        sendKey := mapping.sendKey
 
         ; Defensive cleanup: stop any existing timer to avoid orphan timers on re-entry
         this.StopMappingRepeat(idx)
@@ -547,13 +540,4 @@ class PathCEngine {
             this.repeatTimers.Delete(idx)
         }
     }
-}
-
-; Remove all keys from an engine-owned map in place
-ClearEngineMap(mapObj) {
-    keys := []
-    for key, _ in mapObj
-        keys.Push(key)
-    for _, key in keys
-        mapObj.Delete(key)
 }

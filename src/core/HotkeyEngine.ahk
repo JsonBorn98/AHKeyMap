@@ -15,6 +15,34 @@ global ForegroundProcessHook
 ; Hotkey engine core
 ; ============================================================================
 
+; AHK retains each HotIf callback for the life of the process. Reuse variants
+; in registration order for each key so scope edits preserve priority.
+class ScopedHotkeyCondition {
+    static slots := Map()
+
+    static Acquire(key, checker) {
+        if (checker = "")
+            return ""
+        key := StrLower(key)
+        if !this.slots.Has(key)
+            this.slots[key] := []
+        for condition in this.slots[key] {
+            if (condition.predicate = "" || condition.predicate = checker) {
+                condition.predicate := checker
+                return condition
+            }
+        }
+        condition := ScopedHotkeyCondition()
+        condition.predicate := checker
+        this.slots[key].Push(condition)
+        return condition
+    }
+
+    Call(*) {
+        return this.predicate != "" && this.predicate.Call()
+    }
+}
+
 ; Factory for process-matching closures
 ; Returns a HotIf predicate based on config's processMode
 MakeProcessChecker(cfg) {
@@ -99,37 +127,7 @@ MakeActiveHotkeyRecord(checker := "", configName := "", key := "", keyUp := "") 
 
 ; Unregister all currently active hotkeys
 UnregisterAllHotkeys() {
-    ; Build a lightweight snapshot first to avoid mutating the source structure while iterating
-    hotkeysSnapshot := []
-    for _, hk in ActiveHotkeys {
-        if !IsObject(hk)
-            continue
-
-        checkerVal := ""
-        keyVal := ""
-        keyUpVal := ""
-
-        try {
-            if (hk.HasOwnProp("key"))
-                keyVal := hk.key
-        } catch {
-            continue
-        }
-        if (keyVal = "")
-            continue
-
-        try {
-            if (hk.HasOwnProp("checker") && hk.checker != "")
-                checkerVal := hk.checker
-        }
-
-        try {
-            if (hk.HasOwnProp("keyUp"))
-                keyUpVal := hk.keyUp
-        }
-
-        hotkeysSnapshot.Push({ checker: checkerVal, key: keyVal, keyUp: keyUpVal })
-    }
+    hotkeysSnapshot := ActiveHotkeys.Clone()
 
     ; Cancel both the delayed start and the repeating callback before IDs are reused.
     for idx in HoldTimers.Clone()
@@ -145,18 +143,20 @@ UnregisterAllHotkeys() {
 
     ; Then disable each hotkey from the snapshot, ignoring script-level cleanup errors
     for _, info in hotkeysSnapshot {
-        try {
-            if (info.checker != "")
-                HotIf(info.checker)
-            else
-                HotIf()
-
-            if (info.key != "")
-                Hotkey(info.key, "Off")
-            if (info.keyUp != "")
-                Hotkey(info.keyUp, "Off")
-        } catch {
+        if !IsObject(info) || !info.HasOwnProp("key") || info.key = ""
             continue
+        try {
+            if (info.HasOwnProp("checker") && info.checker != "") {
+                if (info.checker is ScopedHotkeyCondition)
+                    info.checker.predicate := ""
+                HotIf(info.checker)
+            } else {
+                HotIf()
+            }
+
+            try Hotkey(info.key, "Off")
+            if (info.HasOwnProp("keyUp") && info.keyUp != "")
+                try Hotkey(info.keyUp, "Off")
         }
     }
     HotIf()
@@ -452,11 +452,9 @@ RegisterConfigHotkeys(cfg) {
     if (checker != "")
         AllProcessCheckers.Push(checker)
 
-    useCustomHotIf := (checker != "")
-
     ; Register all mappings under this config (A/B register hotkeys, C builds mapping table)
     for idx, mapping in mappings {
-        AppendAll(regErrors, RegisterMapping(mapping, useCustomHotIf, checker, cfg["name"] "|" idx, cfg["name"]))
+        AppendAll(regErrors, RegisterMapping(mapping, checker, cfg["name"] "|" idx, cfg["name"]))
     }
     return regErrors
 }
@@ -464,37 +462,31 @@ RegisterConfigHotkeys(cfg) {
 ; Register a single mapping by dispatching to Path A/B/C
 ; Returns the array of hotkey names that failed registration
 ; (local name avoids shadowing the Mapping class; AHK names are case-insensitive)
-RegisterMapping(m, useCustomHotIf, checker, uniqueIdx, configName) {
+RegisterMapping(m, checker, uniqueIdx, configName) {
     regErrors := []
     path := Mapping.ClassifyPath(m)
 
-    ; Path A: no modifier, direct hotkey registration
-    if (path = Mapping.PATH_A) {
-        if (useCustomHotIf)
-            HotIf(checker)
-        else
-            HotIf()
-        hkInfo := MakeActiveHotkeyRecord(checker, configName)
-        RegisterPathA(m, hkInfo, uniqueIdx, regErrors)
-        ActiveHotkeys.Push(hkInfo)
+    if (path = Mapping.PATH_C) {
+        PathCEngine.Instance.AddMapping(m, uniqueIdx, configName, checker)
         return regErrors
     }
 
-    ; Path B: intercepting combo hotkey (modKey & sourceKey), modifier does not pass through
-    if (path = Mapping.PATH_B) {
-        if (useCustomHotIf)
-            HotIf(checker)
+    key := Mapping.HotkeyStringFor(m)
+    condition := ScopedHotkeyCondition.Acquire(key, checker)
+    hkInfo := MakeActiveHotkeyRecord(condition, configName, key)
+    try {
+        if (condition != "")
+            HotIf(condition)
         else
             HotIf()
-        hkInfo := MakeActiveHotkeyRecord(checker, configName)
-        RegisterPathB(m, hkInfo, uniqueIdx, checker, configName, regErrors)
+        if (path = Mapping.PATH_A)
+            RegisterPathA(m, hkInfo, uniqueIdx, regErrors)
+        else
+            RegisterPathB(m, hkInfo, uniqueIdx, checker, configName, regErrors)
+    } finally {
         ActiveHotkeys.Push(hkInfo)
-        return regErrors
+        HotIf()
     }
-
-    ; Path C: stateful passthrough, handled by Path C engine instead of direct target callback
-    HotIf()
-    PathCEngine.Instance.AddMapping(m, uniqueIdx, configName, checker)
     return regErrors
 }
 
@@ -503,8 +495,6 @@ RegisterPathA(m, hkInfo, uniqueIdx, regErrors) {
     sourceKey := m["SourceKey"]
     targetKey := m["TargetKey"]
     holdRepeat := m["HoldRepeat"]
-
-    hkInfo.key := sourceKey
 
     if (holdRepeat) {
         downCb := HoldDownCallback.Bind(targetKey, m["RepeatDelay"], m["RepeatInterval"], uniqueIdx, sourceKey)
@@ -529,9 +519,7 @@ RegisterPathB(m, hkInfo, uniqueIdx, checker, configName, regErrors) {
     sourceKey := m["SourceKey"]
     targetKey := m["TargetKey"]
     holdRepeat := m["HoldRepeat"]
-    comboKey := Mapping.HotkeyStringFor(m)
-
-    hkInfo.key := comboKey
+    comboKey := hkInfo.key
 
     if (holdRepeat) {
         downCb := HoldDownCallback.Bind(targetKey, m["RepeatDelay"], m["RepeatInterval"], uniqueIdx, sourceKey)
@@ -552,10 +540,12 @@ RegisterPathB(m, hkInfo, uniqueIdx, checker, configName, regErrors) {
     ; Register modifier restore hotkey only once per HotIf scope
     modRegKey := (checker != "" ? configName : "") "|" modKey
     if !InterceptModKeys.Has(modRegKey) {
+        condition := ScopedHotkeyCondition.Acquire(modKey, checker)
+        ActiveHotkeys.Push(MakeActiveHotkeyRecord(condition, configName, modKey))
         try {
+            if (condition != "")
+                HotIf(condition)
             Hotkey(modKey, RestoreModKeyCallback.Bind(modKey), "On")
-            modHkInfo := MakeActiveHotkeyRecord(checker, configName, modKey)
-            ActiveHotkeys.Push(modHkInfo)
             InterceptModKeys[modRegKey] := true
         } catch as e {
             regErrors.Push(modKey)

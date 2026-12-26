@@ -6,6 +6,7 @@
 ; Declare globals shared across modules
 global APP_NAME
 global APP_VERSION
+global AllConfigs
 global MainGui
 global ConfigDDL
 global EnabledCB
@@ -148,7 +149,7 @@ RenderFromState(reloadResult) {
     UpdateStatusText()
 }
 
-; Refresh config dropdown from the config list on disk (no hotkey reload)
+; Render the same working copy used by selection, without re-enumerating INI files.
 ; Invariant: render never mutates the store. This paints the store's
 ; selection into the dropdown and writes nothing back — adopting the
 ; dropdown item here would re-enter Select -> NotifyChanged ->
@@ -159,11 +160,11 @@ RenderFromState(reloadResult) {
 ; callers (StartApp fallback, DeleteConfig re-select) keep the selection
 ; valid whenever configs exist.
 RefreshConfigList() {
-    configs := GetConfigList()
     items := []
     selectIdx := 0
     selectedName := ConfigStore.Instance.SelectedName
-    for i, name in configs {
+    for i, cfg in AllConfigs {
+        name := cfg["name"]
         items.Push(name)
         if (name = selectedName)
             selectIdx := i

@@ -88,9 +88,9 @@ class RButtonStateMachine {
         this.thresholdY := thresholdY > 0 ? Integer(thresholdY) : 4
         this.eligibleSources.Clear()
         if (IsObject(eligibleSources)) {
-            for srcKey, enabled in eligibleSources {
-                if (enabled)
-                    this.eligibleSources[srcKey] := enabled
+            for srcKey, binding in eligibleSources {
+                if (binding)
+                    this.eligibleSources[srcKey] := binding
             }
         }
     }
@@ -629,6 +629,12 @@ class RButtonWin32Hook {
         if (msg = RButtonWin32Hook.WM_MOUSEMOVE && !this.machine.IsTrackingMove())
             return DllCall("User32\CallNextHookEx", "Ptr", 0, "Int", nCode, "Ptr", wParam, "Ptr", lParam, "Ptr")
 
+        ; Ordinary clicks and scrolling need no window, DPI or modifier queries.
+        ; After RightUp, a previously consumed side button may still owe its up.
+        if (msg != RButtonWin32Hook.WM_RBUTTONDOWN && this.machine.state = RButtonStateMachine.STATE_IDLE
+            && !this.machine.swallowedOtherButtons.Count)
+            return DllCall("User32\CallNextHookEx", "Ptr", 0, "Int", nCode, "Ptr", wParam, "Ptr", lParam, "Ptr")
+
         flags := NumGet(lParam, 12, "UInt")
         extraInfo := NumGet(lParam, A_PtrSize = 8 ? 24 : 20, "UPtr")
         if !RButtonWin32Hook.AcceptMouse(flags, extraInfo, msg)
@@ -694,7 +700,7 @@ class RButtonWin32Hook {
         sameTarget := true
         if (this.fgHwnd = 0) {
             sameTarget := false
-        } else if (eventType = "RightDown" || eventType = "RightUp" || this.machine.IsTrackingMove()) {
+        } else if (eventType = "RightDown" || this.machine.IsTrackingMove()) {
             hitHwnd := RButtonWin32Hook.GetRootWindowAtPoint(x, y)
             sameTarget := (hitHwnd = this.fgHwnd)
         }
@@ -788,7 +794,7 @@ class RButtonWin32Hook {
                     loop count {
                         if (!this.active || action.epoch != this.machine.epoch)
                             break
-                        if (this.osHooksInstalled && this.fgHwnd != DllCall("User32\GetForegroundWindow", "Ptr")) {
+                        if (A_Index > 1 && this.osHooksInstalled && this.fgHwnd != DllCall("User32\GetForegroundWindow", "Ptr")) {
                             this.RefreshForeground()
                             return
                         }
